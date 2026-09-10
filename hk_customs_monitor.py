@@ -50,12 +50,27 @@ MACAU_URL = "https://www.customs.gov.mo/cn/news_2.html"
 # 只需下载开头部分即可覆盖最近数周；用 HTTP Range 大幅缩短下载时间。
 MACAU_RANGE_BYTES = 600000
 
+# 星岛日报（stheadline.com）：
+#   其搜索页 /search 是 JS 动态渲染（抓不到结果），且 robots.txt 明确 Disallow: /search，
+#   故改用官方新闻 sitemap —— 含最近约 3 天的全部文章（标题 + 发布时间 + 链接），
+#   文章 URL 的 slug 就是标题本身。robots.txt 已声明该 sitemap，属允许抓取范围。
+STHEADLINE_SITEMAP = "https://www.stheadline.com/sitemap-index.xml"
+
 DEFAULT_CONFIG = {
     # ---- 推送渠道（二选一或都填）----
     # Server酱 Turbo 版 SendKey: 在 https://sct.ftqq.com 登录后获取
     "serverchan_sendkey": "",
     # PushPlus token: 在 https://www.pushplus.plus 登录后获取
     "pushplus_token": "",
+    # PushPlus 一对多群组编码（留空则只推给自己）。
+    # 用途：让多人订阅同一份推送 —— 在 pushplus 官网「发送消息 → 一对多消息」新建群组，
+    # 把「群组编码」填到这里，再把群组二维码发给同事/朋友扫码加入，
+    # 之后每次推送群组内所有人都会在自己微信里收到。
+    "pushplus_topic": "",
+    # 企业微信群机器人 Webhook（留空则不用）。
+    # 注意：官方机器人**只能发到企业内部群**，无法发到含微信用户的外部群/普通微信群。
+    # 获取方式：企业微信 → 目标群 → 右上角设置 → 群机器人 → 添加 → 复制 Webhook 地址。
+    "wecom_webhook": "",
     # ---- 香港海关 ----
     "hk_enabled": True,            # 是否抓取香港海关新闻
     "num_results": 30,             # 每次抓取多少条（网站上限约 30）
@@ -74,6 +89,14 @@ DEFAULT_CONFIG = {
     "macau_keywords": [],          # 澳门可选的额外关键词过滤（留空 = 仅按标签）
     "macau_max_age_days": 7,       # 澳门：只保留最近 N 天发布的新闻
     "macau_max_items": 10,         # 澳门单次推送最多多少条
+    # ---- 星岛日报 ----
+    "stheadline_enabled": True,    # 是否抓取星岛日报
+    "stheadline_sitemap": STHEADLINE_SITEMAP,   # 官方新闻 sitemap（约覆盖最近 3 天）
+    "stheadline_max_items": 10,    # 星岛：单次推送最多多少条
+    "stheadline_max_age_days": 3,  # 星岛：只取最近 N 天（sitemap 本身只有约 3 天）
+    "stheadline_fetch_summary": True,   # 抓文章页 og:description 作为一句话摘要
+    "stheadline_summary_limit": 30,     # 最多为多少篇候选文章抓摘要（控制耗时）
+    "stheadline_customs_terms": ["海關", "海关"],   # 判定「海关相关」的主题词
     # ---- 推送行为 ----
     "notify_when_empty": False,    # 本次没有新内容时是否也推送一条「今日无更新」
     "snippet_chars": 100,          # 每条摘要截取多少字
@@ -109,6 +132,8 @@ def load_config():
     for key, env_name in (
         ("serverchan_sendkey", "SERVERCHAN_SENDKEY"),
         ("pushplus_token", "PUSHPLUS_TOKEN"),
+        ("pushplus_topic", "PUSHPLUS_TOPIC"),
+        ("wecom_webhook", "WECOM_WEBHOOK"),
     ):
         val = os.environ.get(env_name)
         if val and val.strip():
@@ -426,6 +451,121 @@ def collect_macau(cfg, seen):
 
 
 # ---------------------------------------------------------------------------
+# 星岛日报解析
+# ---------------------------------------------------------------------------
+
+def encode_url(u):
+    """把 URL 路径里的原始中文转成百分号编码（sitemap 中的链接是未编码的中文）。"""
+    try:
+        p = urllib.parse.urlsplit(u)
+        return urllib.parse.urlunsplit(
+            (p.scheme, p.netloc, urllib.parse.quote(p.path, safe="/%"), p.query, p.fragment)
+        )
+    except Exception:
+        return u
+
+
+def parse_stheadline_sitemap(xml):
+    """解析星岛新闻 sitemap，返回 [{url, title, date, tags}]。"""
+    out = []
+    for block in re.findall(r"<url>(.*?)</url>", xml, re.S):
+        loc = re.search(r"<loc>(.*?)</loc>", block, re.S)
+        title = re.search(r"<news:title><!\[CDATA\[(.*?)\]\]></news:title>", block, re.S)
+        pub = re.search(r"<news:publication_date>(.*?)</news:publication_date>", block, re.S)
+        kw = re.search(r"<news:keywords><!\[CDATA\[(.*?)\]\]></news:keywords>", block, re.S)
+        if not (loc and title):
+            continue
+        date = (pub.group(1).strip()[:10] if pub else "")
+        out.append(
+            {
+                "url": loc.group(1).strip(),
+                "title": clean_text(title.group(1)),
+                "date": date,
+                "tags": clean_text(kw.group(1)) if kw else "",
+            }
+        )
+    return out
+
+
+def fetch_article_summary(url, timeout=20):
+    """抓文章页的 og:description 作为一句话摘要；失败返回空串（不影响主流程）。"""
+    try:
+        req = urllib.request.Request(
+            encode_url(url),
+            headers={
+                "User-Agent": "Mozilla/5.0 (Windows NT 10.0; Win64; x64)",
+                "Accept-Language": "zh-HK,zh;q=0.9",
+            },
+        )
+        ctx = ssl.create_default_context()
+        r = urllib.request.urlopen(req, timeout=timeout, context=ctx)
+        page = r.read().decode("utf-8", "replace")
+        m = re.search(r'<meta property="og:description" content="(.*?)"', page, re.S)
+        if not m:
+            m = re.search(r'<meta name="description" content="(.*?)"', page, re.S)
+        return clean_text(m.group(1)) if m else ""
+    except Exception as e:
+        log("  星岛摘要抓取失败（%s）: %s" % (url[-40:], e))
+        return ""
+
+
+def collect_stheadline(cfg, seen):
+    """抓取星岛日报 sitemap，按「海关主题 + 共用关键词」过滤，返回新内容列表。"""
+    sitemap_url = cfg.get("stheadline_sitemap") or STHEADLINE_SITEMAP
+    xml = fetch_page(sitemap_url, max_tries=3)
+    entries = parse_stheadline_sitemap(xml)
+    log("星岛: sitemap 解析到 %d 条文章" % len(entries))
+
+    terms = cfg.get("stheadline_customs_terms") or ["海關", "海关"]
+    keywords = cfg.get("keywords") or DEFAULT_CONFIG["keywords"]
+    max_age = cfg.get("stheadline_max_age_days", 3)
+    today = datetime.now().date()
+    cutoff = today - timedelta(days=max_age)
+
+    # 1) 主题范围：标题或标签里提到海关（sitemap 是全部新闻，必须先限定主题）
+    candidates = []
+    for e in entries:
+        hay = e["title"] + " " + e.get("tags", "")
+        if not any(t in hay for t in terms):
+            continue
+        try:
+            d = datetime.strptime(e["date"], "%Y-%m-%d").date()
+        except ValueError:
+            d = None
+        if d is not None and d < cutoff:
+            continue
+        if e["url"] in seen:
+            continue
+        e["_date_obj"] = d or today
+        candidates.append(e)
+    log("星岛: 主题为海关且在 %d 天内、未推送过 %d 条" % (max_age, len(candidates)))
+
+    # 2) 标题已命中共用关键词的优先（先抓它们的摘要），再按时间倒序
+    def title_hit(e):
+        return any(k in e["title"] for k in keywords)
+
+    candidates.sort(key=lambda e: (not title_hit(e), -e["_date_obj"].toordinal()))
+
+    # 3) 抓摘要（数量有上限，控制耗时），再按「标题 + 摘要」判定关键词
+    fetch_summary = cfg.get("stheadline_fetch_summary", True)
+    summary_limit = cfg.get("stheadline_summary_limit", 30)
+    picked = []
+    for i, e in enumerate(candidates):
+        if not fetch_summary:
+            e["snippet"] = e.get("tags", "")
+        elif i < summary_limit:
+            e["snippet"] = fetch_article_summary(e["url"])
+        else:
+            e["snippet"] = ""
+        if hit_keywords(e, keywords):
+            picked.append(e)
+
+    picked.sort(key=lambda r: r["_date_obj"], reverse=True)
+    log("星岛: 命中共用关键词 %d 条" % len(picked))
+    return picked
+
+
+# ---------------------------------------------------------------------------
 # 推送
 # ---------------------------------------------------------------------------
 
@@ -445,15 +585,18 @@ def send_serverchan(sendkey, title, content):
         return False, str(e)
 
 
-def send_pushplus(token, title, content):
-    """PushPlus：POST https://www.pushplus.plus/send  JSON {token,title,content}"""
+def send_pushplus(token, title, content, topic=""):
+    """PushPlus：POST https://www.pushplus.plus/send
+
+    带上 topic（群组编码）时为一对多推送：该群组内所有订阅者都会收到。
+    """
     if not token:
         return False, "未配置 pushplus_token"
     url = "https://www.pushplus.plus/send"
-    payload = json.dumps(
-        {"token": token, "title": title, "content": content, "template": "txt"},
-        ensure_ascii=False,
-    ).encode("utf-8")
+    payload_dict = {"token": token, "title": title, "content": content, "template": "txt"}
+    if topic:
+        payload_dict["topic"] = topic
+    payload = json.dumps(payload_dict, ensure_ascii=False).encode("utf-8")
     req = urllib.request.Request(
         url, data=payload,
         headers={"Content-Type": "application/json", "User-Agent": "Mozilla/5.0"},
@@ -467,17 +610,77 @@ def send_pushplus(token, title, content):
         return False, str(e)
 
 
+def split_for_wecom(content, limit=4000):
+    """按行把内容切成若干段，每段 UTF-8 字节数不超过 limit。
+
+    企业微信 markdown 消息单条上限 4096 字节，超长需分段发送。
+    """
+    chunks = []
+    cur = ""
+    for line in content.split("\n"):
+        candidate = (cur + "\n" + line) if cur else line
+        if len(candidate.encode("utf-8")) > limit and cur:
+            chunks.append(cur)
+            cur = line
+        else:
+            cur = candidate
+    if cur:
+        chunks.append(cur)
+    return chunks or [content[:1000]]
+
+
+def send_wecom(webhook, title, content):
+    """企业微信群机器人：POST webhook，markdown 消息（超长自动分段）。
+
+    仅适用于企业微信**内部群**；官方机器人无法发到含微信用户的外部群。
+    """
+    if not webhook:
+        return False, "未配置 wecom_webhook"
+    text = "### %s\n%s" % (title, content)
+    chunks = split_for_wecom(text)
+    ok_all = True
+    infos = []
+    for i, chunk in enumerate(chunks):
+        payload = json.dumps(
+            {"msgtype": "markdown", "markdown": {"content": chunk}}, ensure_ascii=False
+        ).encode("utf-8")
+        req = urllib.request.Request(
+            webhook, data=payload,
+            headers={"Content-Type": "application/json", "User-Agent": "Mozilla/5.0"},
+        )
+        try:
+            resp = urllib.request.urlopen(req, timeout=30)
+            body = resp.read().decode("utf-8", "replace")
+            ok = '"errcode":0' in body
+            ok_all = ok_all and ok
+            infos.append("第%d/%d段:%s" % (i + 1, len(chunks), "成功" if ok else body[:100]))
+        except Exception as e:
+            ok_all = False
+            infos.append("第%d/%d段失败:%s" % (i + 1, len(chunks), e))
+        if i < len(chunks) - 1:
+            time.sleep(1)   # 机器人限频 20 条/分钟，分段之间稍作间隔
+    return ok_all, "; ".join(infos)
+
+
 # ---------------------------------------------------------------------------
 # 主流程
 # ---------------------------------------------------------------------------
+
+# 各来源板块的显示条数上限对应的配置项
+SECTION_LIMIT_KEYS = {
+    "香港海关": "max_items",
+    "澳门海关": "macau_max_items",
+    "星岛日报": "stheadline_max_items",
+}
+
 
 def build_message(cfg, sections, now_str, snip_chars):
     """构造推送消息。sections = [(来源名, [item...]), ...]"""
     lines = ["【海关查获信息】%s" % now_str, ""]
     total_shown = 0
     for name, items in sections:
-        limit = cfg.get("macau_max_items", 10) if name == "澳门海关" else cfg.get("max_items", 10)
-        shown = items[:limit]
+        limit_key = SECTION_LIMIT_KEYS.get(name, "max_items")
+        shown = items[: cfg.get(limit_key, 10)]
         if not shown:
             continue
         total_shown += len(shown)
@@ -485,11 +688,13 @@ def build_message(cfg, sections, now_str, snip_chars):
         for i, it in enumerate(shown, 1):
             lines.append("%d. %s" % (i, it["title"]))
             lines.append("   %s" % it["url"])
+            line = "   (%s)" % it["date"]
             if it.get("snippet"):
                 s = it["snippet"]
                 if len(s) > snip_chars:
                     s = s[:snip_chars] + "…"
-                lines.append("   (%s) %s" % (it["date"], s))
+                line += " " + s
+            lines.append(line)
             lines.append("")
         if len(items) > len(shown):
             lines.append("（本板块另有 %d 条未展示，见 monitor.log）" % (len(items) - len(shown)))
@@ -517,8 +722,17 @@ def main():
 
     cfg = load_config()
 
-    if not args.dry_run and not (cfg.get("serverchan_sendkey") or cfg.get("pushplus_token")):
-        log("错误：config.json 中 serverchan_sendkey 和 pushplus_token 均为空，请至少填写一个。")
+    has_channel = bool(
+        cfg.get("serverchan_sendkey") or cfg.get("pushplus_token") or cfg.get("wecom_webhook")
+    )
+    if not args.dry_run and not has_channel:
+        log("错误：没有可用的推送渠道（未找到 SendKey / token / 群机器人 Webhook），已中止。")
+        log("  · 本地运行：编辑 config.json 填写 serverchan_sendkey（或 pushplus_token、wecom_webhook）")
+        log("  · GitHub Actions：到仓库 Settings → Secrets and variables → Actions")
+        log("    → New repository secret，名称必须是 SERVERCHAN_SENDKEY（全大写，不能有空格）")
+        log("    → 值填 SendKey 本身；添加后重新运行本工作流")
+        log("  · 若已添加 Secret 仍报此错：检查 Secret 名称拼写，并确认工作流 env 里引用了 secrets.SERVERCHAN_SENDKEY")
+        log("  · 想推送到企业微信群或让多人订阅：见 config.json 里的 pushplus_topic / wecom_webhook 说明")
         sys.exit(1)
 
     # 真实运行加互斥锁，防止开机补跑时两个任务并发导致重复推送
@@ -531,30 +745,55 @@ def main():
         sections = []
 
         # ---- 香港 ----
+        source_total = 0
+        source_failed = 0
         if cfg.get("hk_enabled", True):
+            source_total += 1
             try:
                 hk_new = collect_hk(cfg, seen)
                 all_new.extend(hk_new)
                 if hk_new:
                     sections.append(("香港海关", hk_new))
             except Exception as e:
+                source_failed += 1
                 log("香港抓取失败: %s" % e)
         else:
             log("香港海关已停用（hk_enabled=false）")
 
         # ---- 澳门 ----
         if cfg.get("macau_enabled", True):
+            source_total += 1
             try:
                 mo_new = collect_macau(cfg, seen)
                 all_new.extend(mo_new)
                 if mo_new:
                     sections.append(("澳门海关", mo_new))
             except Exception as e:
+                source_failed += 1
                 log("澳门抓取失败: %s" % e)
         else:
             log("澳门海关已停用（macau_enabled=false）")
 
+        # ---- 星岛日报 ----
+        if cfg.get("stheadline_enabled", True):
+            source_total += 1
+            try:
+                st_new = collect_stheadline(cfg, seen)
+                all_new.extend(st_new)
+                if st_new:
+                    sections.append(("星岛日报", st_new))
+            except Exception as e:
+                source_failed += 1
+                log("星岛日报抓取失败: %s" % e)
+        else:
+            log("星岛日报已停用（stheadline_enabled=false）")
+
         log("合计未推送过的新内容: %d 条" % len(all_new))
+
+        # 所有启用的数据源都失败 → 明确报错退出，避免云端显示"绿色成功"却什么都没抓到
+        if source_total and source_failed == source_total:
+            log("错误：所有数据源均抓取失败，本次运行判定为失败（请查看上方错误信息）。")
+            sys.exit(1)
 
         if not sections and not cfg.get("notify_when_empty"):
             log("无新内容，本次不推送。")
@@ -575,8 +814,14 @@ def main():
             log("Server酱 推送: %s（%s）" % ("成功" if ok else "失败", info))
             ok_any = ok_any or ok
         if cfg.get("pushplus_token"):
-            ok, info = send_pushplus(cfg["pushplus_token"], title, content)
-            log("PushPlus 推送: %s（%s）" % ("成功" if ok else "失败", info))
+            topic = cfg.get("pushplus_topic") or ""
+            ok, info = send_pushplus(cfg["pushplus_token"], title, content, topic)
+            label = "PushPlus 群组推送(topic=%s)" % topic if topic else "PushPlus 推送"
+            log("%s: %s（%s）" % (label, "成功" if ok else "失败", info))
+            ok_any = ok_any or ok
+        if cfg.get("wecom_webhook"):
+            ok, info = send_wecom(cfg["wecom_webhook"], title, content)
+            log("企业微信群机器人 推送: %s（%s）" % ("成功" if ok else "失败", info))
             ok_any = ok_any or ok
 
         # 发送成功后记录已推送 URL
