@@ -1,0 +1,58 @@
+name: Customs Monitor
+
+# 港澳海关查获信息监控：每天香港时间 09:00 / 18:00 自动运行并推送微信
+# 说明：GitHub Actions 的 cron 使用 UTC 时间，香港时间 = UTC+8
+
+on:
+  schedule:
+    - cron: "0 1 * * *"    # 香港时间 09:00（UTC 01:00）
+    - cron: "0 10 * * *"   # 香港时间 18:00（UTC 10:00）
+  workflow_dispatch: {}     # 支持在网页上手动点击运行（用于测试）
+
+permissions:
+  contents: write           # 需要把 seen_urls.json / monitor.log 写回仓库
+
+concurrency:
+  group: customs-monitor
+  cancel-in-progress: false
+
+jobs:
+  run:
+    runs-on: ubuntu-latest
+    timeout-minutes: 20
+
+    steps:
+      - name: 检出仓库
+        uses: actions/checkout@v4
+
+      - name: 安装 Python
+        uses: actions/setup-python@v5
+        with:
+          python-version: "3.11"
+
+      - name: 运行监控脚本
+        env:
+          SERVERCHAN_SENDKEY: ${{ secrets.SERVERCHAN_SENDKEY }}
+          PUSHPLUS_TOKEN: ${{ secrets.PUSHPLUS_TOKEN }}
+        run: python hk_customs_monitor.py
+
+      - name: 保存已推送记录（写回仓库）
+        continue-on-error: true
+        run: |
+          git config user.name "github-actions[bot]"
+          git config user.email "github-actions[bot]@users.noreply.github.com"
+          git add seen_urls.json monitor.log 2>/dev/null || true
+          if git diff --cached --quiet; then
+            echo "无状态变化，跳过提交"
+          else
+            git commit -m "chore: update state ($(date -u '+%Y-%m-%d %H:%M') UTC)"
+            git push
+          fi
+
+      - name: 上传运行日志（便于排查）
+        if: always()
+        uses: actions/upload-artifact@v4
+        with:
+          name: monitor-log-${{ github.run_number }}
+          path: monitor.log
+          if-no-files-found: ignore
