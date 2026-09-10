@@ -1,0 +1,22 @@
+{
+  "serverchan_sendkey": "",
+  "pushplus_token": "",
+  "hk_enabled": true,
+  "num_results": 30,
+  "max_age_days": 2,
+  "keywords": [
+    "檢獲", "查獲", "破獲", "偵破", "販毒", "走私", "私煙", "毒品",
+    "拘捕", "檢控", "被捕", "截獲", "緝獲", "大麻", "可卡因",
+    "冰毒", "海洛英", "搖頭丸", "未完稅", "洗黑錢"
+  ],
+  "max_items": 10,
+  "macau_enabled": true,
+  "macau_url": "https://www.customs.gov.mo/cn/news_2.html",
+  "macau_range_bytes": 600000,
+  "macau_tags": ["執法行動"],
+  "macau_keywords": [],
+  "macau_max_age_days": 7,
+  "macau_max_items": 10,
+  "notify_when_empty": false,
+  "snippet_chars": 100
+}

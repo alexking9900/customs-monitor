@@ -1,0 +1,597 @@
+# -*- coding: utf-8 -*-
+"""
+港澳海关查获信息监控脚本
+========================
+每天定时抓取：
+  1) 香港：search.gov.hk 上「海關」相关的政府新闻公报（关键词过滤查获类）
+  2) 澳门：customs.gov.mo 海关新闻（按「執法行動」等分类过滤）
+去重后合并推送到个人微信（Server酱 / PushPlus）。
+
+用法:
+    python hk_customs_monitor.py            # 正常运行（读取 config.json）
+    python hk_customs_monitor.py --dry-run  # 只预览将推送的内容，不实际发送
+    python hk_customs_monitor.py --reset    # 清空已发送记录（seen_urls.json）
+"""
+
+import argparse
+import html
+import json
+import os
+import re
+import socket
+import ssl
+import sys
+import time
+import urllib.parse
+import urllib.request
+from datetime import datetime, timedelta
+
+# ---------------------------------------------------------------------------
+# 常量
+# ---------------------------------------------------------------------------
+BASE_DIR = os.path.dirname(os.path.abspath(__file__))
+CONFIG_PATH = os.path.join(BASE_DIR, "config.json")
+STATE_PATH = os.path.join(BASE_DIR, "seen_urls.json")
+LOG_PATH = os.path.join(BASE_DIR, "monitor.log")
+LOCK_PATH = os.path.join(BASE_DIR, "monitor.lock")   # 并发互斥锁（防止重复推送）
+
+SEARCH_URL = (
+    "https://www.search.gov.hk/result?ui_lang=zh-hk&proxystylesheet=home_adv_frontend"
+    "&output=xml_no_dtd&ui_charset=utf-8&a_submit=true&query=%E6%B5%B7%E5%85%B3"
+    "&ie=UTF-8&oe=UTF-8&site=gia_home&tpl_id=OSP&gp=0&gp0=gia_home&gp1=&p_size={num}"
+    "&num={num}&doc_type=all&as_filetype=&as_q=&as_epq=&is_epq=&as_oq=%E6%B5%B7%E5%85%B3"
+    "&is_oq=1&as_eq=&is_eq=&r_lang=&lr=&web=this&sw=1&txtonly=0&rwd=0&last_mod="
+    "&sort=date%3AS%3AS%3Ad1"
+)
+
+MACAU_URL = "https://www.customs.gov.mo/cn/news_2.html"
+
+# 澳门页面为全量新闻档案（约 9.6MB，2012 年至今），新闻按最新在前排列，
+# 只需下载开头部分即可覆盖最近数周；用 HTTP Range 大幅缩短下载时间。
+MACAU_RANGE_BYTES = 600000
+
+DEFAULT_CONFIG = {
+    # ---- 推送渠道（二选一或都填）----
+    # Server酱 Turbo 版 SendKey: 在 https://sct.ftqq.com 登录后获取
+    "serverchan_sendkey": "",
+    # PushPlus token: 在 https://www.pushplus.plus 登录后获取
+    "pushplus_token": "",
+    # ---- 香港海关 ----
+    "hk_enabled": True,            # 是否抓取香港海关新闻
+    "num_results": 30,             # 每次抓取多少条（网站上限约 30）
+    "max_age_days": 2,             # 香港：只保留最近 N 天发布的新闻
+    "keywords": [                  # 查获/检获类关键词（标题或摘要命中任一即入选）
+        "檢獲", "查獲", "破獲", "偵破", "販毒", "走私", "私煙", "毒品",
+        "拘捕", "檢控", "被捕", "截獲", "緝獲", "大麻", "可卡因",
+        "冰毒", "海洛英", "搖頭丸", "香煙", "未完稅", "洗黑錢",
+    ],
+    "max_items": 10,               # 香港单次推送最多多少条
+    # ---- 澳门海关 ----
+    "macau_enabled": True,         # 是否抓取澳门海关新闻
+    "macau_url": MACAU_URL,        # 澳门海关新闻页（news_2.html = 執法行動）
+    "macau_range_bytes": 600000,   # 只下载页面开头多少字节（全量约 9.6MB）
+    "macau_tags": ["執法行動"],     # 只推送带这些分类标签的新闻（留空 = 不限制）
+    "macau_keywords": [],          # 澳门可选的额外关键词过滤（留空 = 仅按标签）
+    "macau_max_age_days": 7,       # 澳门：只保留最近 N 天发布的新闻
+    "macau_max_items": 10,         # 澳门单次推送最多多少条
+    # ---- 推送行为 ----
+    "notify_when_empty": False,    # 本次没有新内容时是否也推送一条「今日无更新」
+    "snippet_chars": 100,          # 每条摘要截取多少字
+}
+
+# ---------------------------------------------------------------------------
+# 工具函数
+# ---------------------------------------------------------------------------
+
+def log(msg):
+    """写入日志文件（UTF-8）。"""
+    try:
+        line = "[%s] %s" % (datetime.now().strftime("%Y-%m-%d %H:%M:%S"), msg)
+        with open(LOG_PATH, "a", encoding="utf-8") as f:
+            f.write(line + "\n")
+    except Exception:
+        pass
+    print(msg)
+
+
+def load_config():
+    if not os.path.exists(CONFIG_PATH):
+        with open(CONFIG_PATH, "w", encoding="utf-8") as f:
+            json.dump(DEFAULT_CONFIG, f, ensure_ascii=False, indent=2)
+        log("首次运行：已生成配置文件 %s，请填写推送渠道后重试" % CONFIG_PATH)
+        sys.exit(0)
+    with open(CONFIG_PATH, "r", encoding="utf-8") as f:
+        cfg = json.load(f)
+    merged = dict(DEFAULT_CONFIG)
+    merged.update(cfg)
+    # 云端/CI 环境可用环境变量覆盖敏感配置（如 GitHub Actions Secrets），
+    # 这样密钥不必写进仓库；本地运行时环境变量不存在，行为不变。
+    for key, env_name in (
+        ("serverchan_sendkey", "SERVERCHAN_SENDKEY"),
+        ("pushplus_token", "PUSHPLUS_TOKEN"),
+    ):
+        val = os.environ.get(env_name)
+        if val and val.strip():
+            merged[key] = val.strip()
+    return merged
+
+
+def load_seen():
+    if os.path.exists(STATE_PATH):
+        try:
+            with open(STATE_PATH, "r", encoding="utf-8") as f:
+                return set(json.load(f))
+        except Exception:
+            pass
+    return set()
+
+
+def save_seen(seen):
+    tmp = STATE_PATH + ".tmp"
+    with open(tmp, "w", encoding="utf-8") as f:
+        json.dump(sorted(seen), f, ensure_ascii=False, indent=1)
+    os.replace(tmp, STATE_PATH)
+
+
+def acquire_lock(stale_minutes=30):
+    """创建锁文件防止并发运行（如开机后两个补跑任务同时触发）。
+
+    用 O_EXCL 原子创建；若锁文件已存在且超过 stale_minutes 未更新
+    （说明持有进程已崩溃），则接管。返回 True 表示获得锁。
+    """
+    try:
+        fd = os.open(LOCK_PATH, os.O_CREAT | os.O_EXCL | os.O_WRONLY)
+        os.write(fd, str(os.getpid()).encode("utf-8"))
+        os.close(fd)
+        return True
+    except FileExistsError:
+        try:
+            age = time.time() - os.path.getmtime(LOCK_PATH)
+        except OSError:
+            age = 0
+        if age > stale_minutes * 60:
+            log("检测到过期锁文件（>%d 分钟），接管运行" % stale_minutes)
+            try:
+                os.remove(LOCK_PATH)
+            except OSError:
+                pass
+            return acquire_lock(stale_minutes)
+        log("检测到另一个实例正在运行，本次跳过（锁文件 %s）" % LOCK_PATH)
+        return False
+
+
+def release_lock():
+    try:
+        os.remove(LOCK_PATH)
+    except OSError:
+        pass
+
+
+def fetch_page(url, max_tries=4, timeout=60):
+    """抓取页面（urllib），带重试。"""
+    ctx = ssl.create_default_context()
+    last_err = None
+    for attempt in range(1, max_tries + 1):
+        try:
+            req = urllib.request.Request(
+                url, headers={"User-Agent": "Mozilla/5.0 (Windows NT 10.0; Win64; x64)"}
+            )
+            resp = urllib.request.urlopen(req, timeout=timeout, context=ctx)
+            return resp.read().decode("utf-8", "replace")
+        except Exception as e:
+            last_err = e
+            log("  香港抓取失败（第 %d/%d 次）: %s" % (attempt, max_tries, e))
+            time.sleep(5 * attempt)
+    raise RuntimeError("多次抓取失败: %s" % last_err)
+
+
+def fetch_macau(url, max_tries=3, timeout=60, range_bytes=MACAU_RANGE_BYTES):
+    """抓取澳门海关页面（原始 TLS socket + HTTP Range，带重试）。
+
+    澳门网站响应慢且体积大（约 9.6MB 全量新闻内联页），
+    urllib 在该站上易超时，故用原生 socket + TLS 实现；
+    新闻按最新在前排列，用 Range 只取开头部分即可覆盖最近数周。
+    """
+    ctx = ssl.create_default_context()
+    parsed = urllib.parse.urlparse(url)
+    host = parsed.hostname
+    path = parsed.path or "/"
+    last_err = None
+    for attempt in range(1, max_tries + 1):
+        try:
+            sock = socket.create_connection((host, 443), timeout=timeout)
+            tls = ctx.wrap_socket(sock, server_hostname=host)
+            tls.settimeout(timeout)
+            req = (
+                "GET %s HTTP/1.1\r\nHost: %s\r\nUser-Agent: Mozilla/5.0 (Windows NT 10.0; Win64; x64)\r\n"
+                "Accept: text/html\r\nRange: bytes=0-%d\r\nConnection: close\r\n\r\n"
+                % (path, host, range_bytes)
+            )
+            tls.sendall(req.encode("utf-8"))
+            buf = b""
+            while True:
+                try:
+                    chunk = tls.recv(65536)
+                except socket.timeout:
+                    break
+                if not chunk:
+                    break
+                buf += chunk
+            tls.close()
+            idx = buf.find(b"\r\n\r\n")
+            body = buf[idx + 4:] if idx >= 0 else buf
+            text = body.decode("utf-8", "replace")
+            if len(text) < 50000:
+                raise RuntimeError("响应体过小 (%d 字节)" % len(text))
+            return text
+        except Exception as e:
+            last_err = e
+            log("  澳门抓取失败（第 %d/%d 次）: %s" % (attempt, max_tries, e))
+            time.sleep(5 * attempt)
+    raise RuntimeError("澳门多次抓取失败: %s" % last_err)
+
+
+def clean_text(s):
+    """去掉 HTML 标签、实体、零宽字符，压缩空白。"""
+    if not s:
+        return ""
+    s = re.sub(r"<[^>]+>", "", s)          # 去标签（<strong> 等）
+    s = html.unescape(s)                    # 还原 &amp; &nbsp; 等
+    s = s.replace("\u200b", "").replace("\ufeff", "")
+    s = re.sub(r"\s+", " ", s).strip()
+    return s
+
+
+def clean_snippet(s, title):
+    """清洗搜索摘要：去掉导航噪音（...| 網頁指南）和重复的标题前缀。"""
+    if not s:
+        return ""
+    # 去掉开头省略号、竖线和「網頁指南」等导航文字
+    s = re.sub(r"^\.{2,}", "", s)
+    s = re.sub(r"^\s*\|?\s*網頁指南\s*", "", s)
+    s = re.sub(r"^\s*\|", "", s).strip()
+    # 摘要开头若重复标题（可能多次），去掉
+    t = clean_text(title)
+    while t and s.startswith(t):
+        s = s[len(t):].lstrip(" .|，,。")
+    return s.strip()
+
+
+def hit_keywords(item, keywords):
+    """标题或摘要是否命中任一关键词。"""
+    hay = item["title"] + " " + item.get("snippet", "")
+    return any(k in hay for k in keywords)
+
+
+# ---------------------------------------------------------------------------
+# 香港海关解析
+# ---------------------------------------------------------------------------
+
+def parse_results(page):
+    """
+    从 search.gov.hk HTML 中解析出结果列表。
+    每条结果结构：
+      <div class="item">
+        <div class="title"><a id="waSearchResultTitleN" href="URL">...<span>标题</span>...</a></div>
+        <p class="description"><span class="itemDetailsDescription">摘要</span></p>
+        <div class="miscHolder"><span class="misc">大小</span><span class="misc">日期</span>...</div>
+    """
+    results = []
+    # 按 <div class="item"> 切块
+    blocks = re.split(r'<div class="item">', page)[1:]
+    for block in blocks:
+        m_url = re.search(r'<a[^>]+id="waSearchResultTitle\d+"[^>]+href="([^"]+)"', block)
+        if not m_url:
+            continue
+        m_title = re.search(r'id="waSearchResultTitle\d+"[^>]*>(.*?)</a>', block, re.S)
+        m_desc = re.search(r'<span class="itemDetailsDescription"[^>]*>(.*?)</span>', block, re.S)
+        m_date = re.search(r'<span class="misc">(\d{4}-\d{2}-\d{2})</span>', block)
+        title = clean_text(m_title.group(1)) if m_title else ""
+        desc = clean_snippet(clean_text(m_desc.group(1)) if m_desc else "", title)
+        date = m_date.group(1) if m_date else ""
+        results.append(
+            {"url": m_url.group(1), "title": title, "snippet": desc, "date": date}
+        )
+    return results
+
+
+def collect_hk(cfg, seen):
+    """抓取、过滤、去重香港海关新闻，返回新内容列表。"""
+    url = SEARCH_URL.format(num=cfg.get("num_results", 30))
+    page = fetch_page(url)
+    results = parse_results(page)
+    log("香港: 抓取到 %d 条结果" % len(results))
+
+    keywords = cfg.get("keywords") or DEFAULT_CONFIG["keywords"]
+    filtered = [r for r in results if hit_keywords(r, keywords)]
+    log("香港: 命中关键词 %d 条" % len(filtered))
+
+    max_age = cfg.get("max_age_days", 2)
+    today = datetime.now().date()
+    cutoff = today - timedelta(days=max_age)
+    dated = []
+    for r in filtered:
+        try:
+            d = datetime.strptime(r["date"], "%Y-%m-%d").date()
+        except ValueError:
+            d = None
+        if d is None or d >= cutoff:
+            r["_date_obj"] = d or today
+            dated.append(r)
+    log("香港: 最近 %d 天内 %d 条" % (max_age, len(dated)))
+
+    dated.sort(key=lambda r: r["_date_obj"], reverse=True)
+    new_items = [r for r in dated if r["url"] not in seen]
+    log("香港: 未推送过的新内容 %d 条" % len(new_items))
+    return new_items
+
+
+# ---------------------------------------------------------------------------
+# 澳门海关解析
+# ---------------------------------------------------------------------------
+
+def parse_macau_date(s):
+    """解析 '2026年08月20日' -> date"""
+    m = re.match(r"(\d{4})年(\d{1,2})月(\d{1,2})日", s or "")
+    if m:
+        try:
+            return datetime(int(m.group(1)), int(m.group(2)), int(m.group(3))).date()
+        except ValueError:
+            return None
+    return None
+
+
+def parse_macau(page):
+    """
+    解析澳门海关新闻页内嵌的 JS 数据数组（let arr = [...]）。
+    每条新闻对象结构：
+      {
+        title:`标题`,
+        url:`/cn/news_details/article/xxx.html`,
+        href:`#`,
+        body:`<html>...`.replace(/<[^>]*>/g, ''),
+        date:`2026年08月20日`,
+        tags:[{name:`執法行動`,...}, ...],
+      }
+    """
+    m_start = re.search(r"let arr = \[", page)
+    if not m_start:
+        return []
+    # 页面可能只下载了开头部分（Range 请求），不要求找到数组结尾
+    arr_text = page[m_start.end():]
+
+    # 锚点定位每条新闻（title + url，字段有界，正则安全）
+    # 只解析开头最多 MAX 条（新闻按最新在前排列，覆盖最近数月足够）
+    MAX_ANCHORS = 500
+    anchors = list(
+        re.finditer(r"title:`([^`]*)`,\s*url:`([^`]*)`", arr_text)
+    )[:MAX_ANCHORS]
+    RX_DATE = re.compile(r"date:`([^`]*)`")
+    RX_BODY = re.compile(r"body:`(.*?)`\.replace", re.S)
+
+    results = []
+    for i, m in enumerate(anchors):
+        start = m.start()
+        end = anchors[i + 1].start() if i + 1 < len(anchors) else len(arr_text)
+        block = arr_text[start:end]
+        title, url = m.groups()
+        md = RX_DATE.search(block)
+        mb = RX_BODY.search(block)
+        tags = re.findall(r"name:`([^`]*)`", block)
+        body_clean = clean_text(mb.group(1)) if mb else ""
+        full_url = url if url.startswith("http") else ("https://www.customs.gov.mo" + url)
+        results.append(
+            {
+                "url": full_url,
+                "title": clean_text(title),
+                "snippet": body_clean,
+                "date": md.group(1) if md else "",
+                "tags": tags,
+            }
+        )
+    return results
+
+
+def collect_macau(cfg, seen):
+    """抓取、过滤、去重澳门海关新闻，返回新内容列表。"""
+    page = fetch_macau(
+        cfg.get("macau_url") or MACAU_URL,
+        range_bytes=cfg.get("macau_range_bytes", MACAU_RANGE_BYTES),
+    )
+    items = parse_macau(page)
+    log("澳门: 解析到 %d 条新闻（开头部分）" % len(items))
+
+    tags = cfg.get("macau_tags") or []
+    kws = cfg.get("macau_keywords") or []
+    max_age = cfg.get("macau_max_age_days", 7)
+    today = datetime.now().date()
+    cutoff = today - timedelta(days=max_age)
+
+    out = []
+    for it in items:
+        d = parse_macau_date(it["date"])
+        it["_date_obj"] = d or today
+        # 新闻按最新在前排列，遇到早于窗口的即可停止
+        if d is not None and d < cutoff:
+            break
+        if tags and not any(t in it.get("tags", []) for t in tags):
+            continue
+        if kws and not hit_keywords(it, kws):
+            continue
+        if it["url"] not in seen:
+            out.append(it)
+    out.sort(key=lambda r: r["_date_obj"], reverse=True)
+    log("澳门: 符合标签/日期且未推送过 %d 条" % len(out))
+    return out
+
+
+# ---------------------------------------------------------------------------
+# 推送
+# ---------------------------------------------------------------------------
+
+def send_serverchan(sendkey, title, content):
+    """Server酱 Turbo 版：POST https://sctapi.ftqq.com/{sendkey}.send"""
+    if not sendkey:
+        return False, "未配置 serverchan_sendkey"
+    url = "https://sctapi.ftqq.com/%s.send" % sendkey
+    data = urllib.parse.urlencode({"title": title, "desp": content}).encode("utf-8")
+    req = urllib.request.Request(url, data=data, headers={"User-Agent": "Mozilla/5.0"})
+    try:
+        resp = urllib.request.urlopen(req, timeout=30)
+        body = resp.read().decode("utf-8", "replace")
+        ok = '"code":0' in body or '"errno":0' in body or 'success' in body.lower()
+        return ok, body[:200]
+    except Exception as e:
+        return False, str(e)
+
+
+def send_pushplus(token, title, content):
+    """PushPlus：POST https://www.pushplus.plus/send  JSON {token,title,content}"""
+    if not token:
+        return False, "未配置 pushplus_token"
+    url = "https://www.pushplus.plus/send"
+    payload = json.dumps(
+        {"token": token, "title": title, "content": content, "template": "txt"},
+        ensure_ascii=False,
+    ).encode("utf-8")
+    req = urllib.request.Request(
+        url, data=payload,
+        headers={"Content-Type": "application/json", "User-Agent": "Mozilla/5.0"},
+    )
+    try:
+        resp = urllib.request.urlopen(req, timeout=30)
+        body = resp.read().decode("utf-8", "replace")
+        ok = '"code":200' in body or '"success"' in body.lower()
+        return ok, body[:200]
+    except Exception as e:
+        return False, str(e)
+
+
+# ---------------------------------------------------------------------------
+# 主流程
+# ---------------------------------------------------------------------------
+
+def build_message(cfg, sections, now_str, snip_chars):
+    """构造推送消息。sections = [(来源名, [item...]), ...]"""
+    lines = ["【海关查获信息】%s" % now_str, ""]
+    total_shown = 0
+    for name, items in sections:
+        limit = cfg.get("macau_max_items", 10) if name == "澳门海关" else cfg.get("max_items", 10)
+        shown = items[:limit]
+        if not shown:
+            continue
+        total_shown += len(shown)
+        lines.append("── %s ──" % name)
+        for i, it in enumerate(shown, 1):
+            lines.append("%d. %s" % (i, it["title"]))
+            lines.append("   %s" % it["url"])
+            if it.get("snippet"):
+                s = it["snippet"]
+                if len(s) > snip_chars:
+                    s = s[:snip_chars] + "…"
+                lines.append("   (%s) %s" % (it["date"], s))
+            lines.append("")
+        if len(items) > len(shown):
+            lines.append("（本板块另有 %d 条未展示，见 monitor.log）" % (len(items) - len(shown)))
+            lines.append("")
+    if not sections:
+        # 开启 notify_when_empty 时，无新内容也推送一条确认消息
+        lines.append("今日无新增查获/检获类新闻，任务运行正常。")
+        lines.append("")
+    content = "\n".join(lines).rstrip()
+    title = "海关查获信息 %s（%d 条）" % (now_str[:10], total_shown)
+    return title, content
+
+
+def main():
+    parser = argparse.ArgumentParser(description="港澳海关查获信息监控")
+    parser.add_argument("--dry-run", action="store_true", help="只预览，不发送不记录")
+    parser.add_argument("--reset", action="store_true", help="清空已发送记录")
+    args = parser.parse_args()
+
+    if args.reset:
+        if os.path.exists(STATE_PATH):
+            os.remove(STATE_PATH)
+            log("已清空 %s" % STATE_PATH)
+        return
+
+    cfg = load_config()
+
+    if not args.dry_run and not (cfg.get("serverchan_sendkey") or cfg.get("pushplus_token")):
+        log("错误：config.json 中 serverchan_sendkey 和 pushplus_token 均为空，请至少填写一个。")
+        sys.exit(1)
+
+    # 真实运行加互斥锁，防止开机补跑时两个任务并发导致重复推送
+    if not args.dry_run and not acquire_lock():
+        return
+    try:
+        log("==== 开始抓取（%s）====" % datetime.now().strftime("%Y-%m-%d %H:%M:%S"))
+        seen = load_seen()
+        all_new = []
+        sections = []
+
+        # ---- 香港 ----
+        if cfg.get("hk_enabled", True):
+            try:
+                hk_new = collect_hk(cfg, seen)
+                all_new.extend(hk_new)
+                if hk_new:
+                    sections.append(("香港海关", hk_new))
+            except Exception as e:
+                log("香港抓取失败: %s" % e)
+        else:
+            log("香港海关已停用（hk_enabled=false）")
+
+        # ---- 澳门 ----
+        if cfg.get("macau_enabled", True):
+            try:
+                mo_new = collect_macau(cfg, seen)
+                all_new.extend(mo_new)
+                if mo_new:
+                    sections.append(("澳门海关", mo_new))
+            except Exception as e:
+                log("澳门抓取失败: %s" % e)
+        else:
+            log("澳门海关已停用（macau_enabled=false）")
+
+        log("合计未推送过的新内容: %d 条" % len(all_new))
+
+        if not sections and not cfg.get("notify_when_empty"):
+            log("无新内容，本次不推送。")
+            return
+
+        now_str = datetime.now().strftime("%Y-%m-%d %H:%M")
+        snip_chars = cfg.get("snippet_chars", 100)
+        title, content = build_message(cfg, sections, now_str, snip_chars)
+
+        if args.dry_run:
+            print("\n----- 预览消息 -----\n%s\n----- 结束 -----\n" % content)
+            return
+
+        # 推送
+        ok_any = False
+        if cfg.get("serverchan_sendkey"):
+            ok, info = send_serverchan(cfg["serverchan_sendkey"], title, content)
+            log("Server酱 推送: %s（%s）" % ("成功" if ok else "失败", info))
+            ok_any = ok_any or ok
+        if cfg.get("pushplus_token"):
+            ok, info = send_pushplus(cfg["pushplus_token"], title, content)
+            log("PushPlus 推送: %s（%s）" % ("成功" if ok else "失败", info))
+            ok_any = ok_any or ok
+
+        # 发送成功后记录已推送 URL
+        if ok_any:
+            for r in all_new:
+                seen.add(r["url"])
+            save_seen(seen)
+            log("已记录 %d 个新 URL 到 %s" % (len(all_new), STATE_PATH))
+        else:
+            log("推送全部失败，本次不记录已读状态（下次运行会重试这些内容）。")
+
+        log("==== 完成 ====")
+    finally:
+        release_lock()
+
+
+if __name__ == "__main__":
+    main()
