@@ -5,8 +5,8 @@ name: Customs Monitor
 
 on:
   schedule:
-    - cron: "0 1 * * *"    # 香港时间 09:00（UTC 01:00）
-    - cron: "0 10 * * *"   # 香港时间 18:00（UTC 10:00）
+    - cron: "30 0 * * *"    # 香港时间 08:30（UTC 00:30）
+    - cron: "30 13 * * *"   # 香港时间 21:30（UTC 13:30）
   workflow_dispatch: {}     # 支持在网页上手动点击运行（用于测试）
 
 permissions:
