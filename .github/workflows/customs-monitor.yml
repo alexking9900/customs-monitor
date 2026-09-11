@@ -1,6 +1,6 @@
 name: Customs Monitor
 
-# 港澳海关查获信息监控：每天香港时间 09:00 / 18:00 自动运行并推送微信
+# 港澳海关查获信息监控：每天香港时间 08:30 / 21:30 自动运行并推送微信
 # 说明：GitHub Actions 的 cron 使用 UTC 时间，香港时间 = UTC+8
 
 on:
@@ -10,7 +10,7 @@ on:
   workflow_dispatch: {}     # 支持在网页上手动点击运行（用于测试）
 
 permissions:
-  contents: write           # 需要把 seen_urls.json / monitor.log 写回仓库
+  contents: write           # 需要把 seen_urls.json / monitor.log / archive 每日存档写回仓库
 
 concurrency:
   group: customs-monitor
@@ -30,29 +30,50 @@ jobs:
         with:
           python-version: "3.11"
 
+      - name: 检查推送密钥是否已配置
+        env:
+          SERVERCHAN_SENDKEY: ${{ secrets.SERVERCHAN_SENDKEY }}
+          PUSHPLUS_TOKEN: ${{ secrets.PUSHPLUS_TOKEN }}
+        run: |
+          if [ -z "$SERVERCHAN_SENDKEY" ] && [ -z "$PUSHPLUS_TOKEN" ]; then
+            echo "::error title=缺少推送密钥::没有读到 SERVERCHAN_SENDKEY（也没有 PUSHPLUS_TOKEN）。解决办法：仓库 Settings → Secrets and variables → Actions → New repository secret，名称必须正好是 SERVERCHAN_SENDKEY，值为你的 Server酱 SendKey，保存后重新运行本工作流。"
+            exit 1
+          fi
+          if [ -n "$SERVERCHAN_SENDKEY" ]; then
+            echo "Server酱 SendKey 已读到，长度 ${#SERVERCHAN_SENDKEY} 位"
+          fi
+          if [ -n "$PUSHPLUS_TOKEN" ]; then
+            echo "PushPlus token 已读到，长度 ${#PUSHPLUS_TOKEN} 位"
+          fi
+
       - name: 运行监控脚本
         env:
           SERVERCHAN_SENDKEY: ${{ secrets.SERVERCHAN_SENDKEY }}
           PUSHPLUS_TOKEN: ${{ secrets.PUSHPLUS_TOKEN }}
         run: python hk_customs_monitor.py
 
-      - name: 保存已推送记录（写回仓库）
+      - name: 保存已推送记录与每日存档（写回仓库）
+        if: always()
         continue-on-error: true
         run: |
           git config user.name "github-actions[bot]"
           git config user.email "github-actions[bot]@users.noreply.github.com"
-          git add seen_urls.json monitor.log 2>/dev/null || true
+          git add seen_urls.json monitor.log archive 2>/dev/null || true
           if git diff --cached --quiet; then
             echo "无状态变化，跳过提交"
           else
-            git commit -m "chore: update state ($(date -u '+%Y-%m-%d %H:%M') UTC)"
-            git push
+            git commit -m "chore: update state & daily archive ($(date -u '+%Y-%m-%d %H:%M') UTC)"
+            if ! git push; then
+              echo "::warning title=状态未能写回仓库::git push 失败。请检查 Settings → Actions → General → Workflow permissions 是否设为 Read and write permissions。本次推送已完成，但在修好之前，之后可能重复推送同一批新闻，每日存档也不会出现在仓库里。"
+            fi
           fi
 
-      - name: 上传运行日志（便于排查）
+      - name: 上传运行日志与每日存档（便于排查/下载）
         if: always()
         uses: actions/upload-artifact@v7
         with:
           name: monitor-log-${{ github.run_number }}
-          path: monitor.log
+          path: |
+            monitor.log
+            archive
           if-no-files-found: ignore
