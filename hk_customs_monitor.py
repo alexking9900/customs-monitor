@@ -7,9 +7,13 @@
   2) 澳门：customs.gov.mo 海关新闻（按「執法行動」等分类过滤）
 去重后合并推送到个人微信（Server酱 / PushPlus）。
 
+每次运行还会把本次**新发现**的条目按天写成 markdown 存档：
+    archive/2026-09-10.md   —— 当天记录（同一天内按链接去重，可反复追加）
+    archive/index.md        —— 所有日期的目录索引
+
 用法:
     python hk_customs_monitor.py            # 正常运行（读取 config.json）
-    python hk_customs_monitor.py --dry-run  # 只预览将推送的内容，不实际发送
+    python hk_customs_monitor.py --dry-run  # 只预览将推送的内容，不实际发送、不写存档
     python hk_customs_monitor.py --reset    # 清空已发送记录（seen_urls.json）
 """
 
@@ -34,6 +38,8 @@ CONFIG_PATH = os.path.join(BASE_DIR, "config.json")
 STATE_PATH = os.path.join(BASE_DIR, "seen_urls.json")
 LOG_PATH = os.path.join(BASE_DIR, "monitor.log")
 LOCK_PATH = os.path.join(BASE_DIR, "monitor.lock")   # 并发互斥锁（防止重复推送）
+ARCHIVE_DIR = os.path.join(BASE_DIR, "archive")      # 每日 markdown 存档目录
+ARCHIVE_INDEX = "index.md"                           # 存档目录索引文件名
 
 SEARCH_URL = (
     "https://www.search.gov.hk/result?ui_lang=zh-hk&proxystylesheet=home_adv_frontend"
@@ -100,6 +106,11 @@ DEFAULT_CONFIG = {
     # ---- 推送行为 ----
     "notify_when_empty": False,    # 本次没有新内容时是否也推送一条「今日无更新」
     "snippet_chars": 100,          # 每条摘要截取多少字
+    # ---- 每日 markdown 存档 ----
+    "archive_enabled": True,       # 是否把每次新抓到的内容按天写成 archive/YYYY-MM-DD.md
+    "archive_dir": "archive",      # 存档目录（相对脚本所在目录；填绝对路径也可以）
+    "archive_max_items": 0,        # 每个来源每天最多存档多少条（0 = 不限；推送只显示前 N 条，存档保留全部）
+    "archive_snippet_chars": 300,  # 存档里每条摘要截取多少字（比推送长，方便日后回看）
 }
 
 # ---------------------------------------------------------------------------
@@ -123,7 +134,7 @@ def load_config():
             json.dump(DEFAULT_CONFIG, f, ensure_ascii=False, indent=2)
         log("首次运行：已生成配置文件 %s，请填写推送渠道后重试" % CONFIG_PATH)
         sys.exit(0)
-    with open(CONFIG_PATH, "r", encoding="utf-8") as f:
+    with open(CONFIG_PATH, "r", encoding="utf-8-sig") as f:   # utf-8-sig 兼容记事本保存的 BOM
         cfg = json.load(f)
     merged = dict(DEFAULT_CONFIG)
     merged.update(cfg)
@@ -144,7 +155,7 @@ def load_config():
 def load_seen():
     if os.path.exists(STATE_PATH):
         try:
-            with open(STATE_PATH, "r", encoding="utf-8") as f:
+            with open(STATE_PATH, "r", encoding="utf-8-sig") as f:
                 return set(json.load(f))
         except Exception:
             pass
@@ -663,6 +674,182 @@ def send_wecom(webhook, title, content):
 
 
 # ---------------------------------------------------------------------------
+# 每日 markdown 存档
+# ---------------------------------------------------------------------------
+
+def archive_dir_path(cfg):
+    """返回存档目录的绝对路径。"""
+    d = cfg.get("archive_dir") or ARCHIVE_DIR
+    if not os.path.isabs(d):
+        d = os.path.join(BASE_DIR, d)
+    return d
+
+
+def write_text_atomic(path, text):
+    """先写临时文件再替换，避免中途失败留下半个文件。"""
+    tmp = path + ".tmp"
+    with open(tmp, "w", encoding="utf-8") as f:
+        f.write(text)
+    os.replace(tmp, path)
+
+
+def extract_urls(text):
+    """从已有存档文本里提取全部 URL（用于同一天内去重）。"""
+    urls = set()
+    for m in re.finditer(r"https?://[^\s<>\"'|]+", text or ""):
+        urls.add(m.group(0).rstrip(".,;:，。；）)】]》"))
+    return urls
+
+
+def format_tags(tags, limit=120):
+    """把 tags（澳门是列表、星岛是字符串）整理成一行显示文本。"""
+    if not tags:
+        return ""
+    if isinstance(tags, (list, tuple)):
+        s = "、".join([str(t) for t in tags if t])
+    else:
+        s = str(tags)
+    if len(s) > limit:
+        s = s[:limit] + "…"
+    return s
+
+
+def format_archive_item(idx, it, snip_chars):
+    """把一条新闻渲染成 markdown 片段。"""
+    lines = ["### %d. %s" % (idx, (it.get("title") or "(无标题)").strip()), ""]
+    meta = []
+    if it.get("date"):
+        meta.append("日期：%s" % it["date"])
+    tags = format_tags(it.get("tags"))
+    if tags:
+        meta.append("标签：%s" % tags)
+    if meta:
+        lines.append("- " + " ｜ ".join(meta))
+    # 存档里用百分号编码的链接（星岛的文章 URL 带中文，编码后在 markdown 里才能点开）
+    lines.append("- 链接：<%s>" % encode_url(it["url"]))
+    s = (it.get("snippet") or "").strip()
+    if s:
+        if snip_chars and len(s) > snip_chars:
+            s = s[:snip_chars] + "…"
+        lines.append("- 摘要：%s" % s)
+    lines.append("")
+    return "\n".join(lines)
+
+
+def update_archive_index(dir_path):
+    """扫描存档目录，重新生成 index.md 目录表。"""
+    rows = []
+    try:
+        names = sorted(os.listdir(dir_path))
+    except OSError:
+        return
+    for fn in names:
+        m = re.match(r"^(\d{4}-\d{2}-\d{2})\.md$", fn)
+        if not m:
+            continue
+        try:
+            with open(os.path.join(dir_path, fn), "r", encoding="utf-8") as f:
+                text = f.read()
+        except OSError:
+            continue
+        rows.append((m.group(1), text.count("\n### "), fn))
+    rows.sort(reverse=True)
+    lines = [
+        "# 港澳海关查获信息 · 存档目录", "",
+        "> 本文件由 hk_customs_monitor.py 自动维护，每次有新内容时刷新。",
+        "> 每天一个文件，记录当天**新发现**的查获/检获类信息（同一天内按链接去重）。", "",
+        "| 日期 | 条数 | 文件 |", "|---|---:|---|",
+    ]
+    for day, n, fn in rows:
+        lines.append("| %s | %d | [%s](%s) |" % (day, n, fn, fn))
+    lines.append("")
+    if rows:
+        lines.append("共 %d 天、%d 条记录。" % (len(rows), sum(n for _, n, _ in rows)))
+    else:
+        lines.append("暂无存档记录。")
+    lines.append("")
+    write_text_atomic(os.path.join(dir_path, ARCHIVE_INDEX), "\n".join(lines))
+
+
+def write_archive(cfg, sections, now):
+    """把本次新抓到的内容追加写入 archive/YYYY-MM-DD.md，返回实际写入条数。
+
+    - 只记录**本次新发现**（未推送过）的条目，推送里被 max_items 截掉的部分也会完整保存；
+    - 同一天内按链接去重，所以重复运行 / 推送失败后补跑不会写重；
+    - 没有新内容时不动当天文件。
+    """
+    entries = [(name, items) for name, items in sections if items]
+    if not entries:
+        return 0
+
+    dir_path = archive_dir_path(cfg)
+    os.makedirs(dir_path, exist_ok=True)
+    day = now.strftime("%Y-%m-%d")
+    path = os.path.join(dir_path, day + ".md")
+
+    old = ""
+    if os.path.exists(path):
+        try:
+            with open(path, "r", encoding="utf-8") as f:
+                old = f.read()
+        except OSError:
+            old = ""
+
+    known = extract_urls(old)
+    max_items = int(cfg.get("archive_max_items") or 0)
+    snip_chars = int(cfg.get("archive_snippet_chars") or 300)
+
+    blocks = []
+    written = 0
+    for name, items in entries:
+        picked = []
+        for it in items:
+            url = it.get("url") or ""
+            if not url:
+                continue
+            # 原始 URL 与编码后的 URL 都算已知，避免重复写入
+            link = encode_url(url)
+            if url in known or link in known:
+                continue
+            known.add(url)
+            known.add(link)
+            picked.append(it)
+            if max_items and len(picked) >= max_items:
+                break
+        if not picked:
+            continue
+        blocks.append("## %s ｜ %s（%d 条）" % (now.strftime("%H:%M"), name, len(picked)))
+        blocks.append("")
+        for i, it in enumerate(picked, 1):
+            blocks.append(format_archive_item(i, it, snip_chars))
+        written += len(picked)
+
+    if not written:
+        log("存档：%s 无新增条目，未修改存档文件" % day)
+        return 0
+
+    # 保留已有的正文（从第一个二级标题开始），重新生成头部
+    body = ""
+    if old:
+        idx = old.find("\n## ")
+        if idx >= 0:
+            body = old[idx + 1:].strip()
+    new_block = "\n".join(blocks).rstrip() + "\n"
+    body_full = (body + "\n\n" + new_block) if body else new_block
+    total = body_full.count("\n### ")
+    header = (
+        "# 港澳海关查获信息 · %s\n\n"
+        "> 自动存档：每次运行把新抓到的条目追加到这里，同一天内按链接去重。\n"
+        "> 本日累计 %d 条；所有日期的目录见 [index.md](%s)。\n\n"
+        % (day, total, ARCHIVE_INDEX)
+    )
+    write_text_atomic(path, header + body_full)
+    update_archive_index(dir_path)
+    log("存档：已写入 %d 条到 %s（本日累计 %d 条）" % (written, path, total))
+    return written
+
+
+# ---------------------------------------------------------------------------
 # 主流程
 # ---------------------------------------------------------------------------
 
@@ -795,11 +982,24 @@ def main():
             log("错误：所有数据源均抓取失败，本次运行判定为失败（请查看上方错误信息）。")
             sys.exit(1)
 
+        now = datetime.now()
+
+        # ---- 每日 markdown 存档 ----
+        # 放在推送之前写入：即使推送渠道出问题，当天的抓取结果也已保存下来。
+        # 只记录本次新发现的条目（推送里被 max_items 截掉的部分同样会完整存档）。
+        if cfg.get("archive_enabled", True) and not args.dry_run:
+            try:
+                write_archive(cfg, sections, now)
+            except Exception as e:
+                log("存档写入失败（不影响推送）: %s" % e)
+        elif args.dry_run:
+            log("预览模式：不写每日存档")
+
         if not sections and not cfg.get("notify_when_empty"):
             log("无新内容，本次不推送。")
             return
 
-        now_str = datetime.now().strftime("%Y-%m-%d %H:%M")
+        now_str = now.strftime("%Y-%m-%d %H:%M")
         snip_chars = cfg.get("snippet_chars", 100)
         title, content = build_message(cfg, sections, now_str, snip_chars)
 

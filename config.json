@@ -1,6 +1,8 @@
 {
   "serverchan_sendkey": "",
   "pushplus_token": "",
+  "pushplus_topic": "",
+  "wecom_webhook": "",
   "hk_enabled": true,
   "num_results": 30,
   "max_age_days": 2,
@@ -17,6 +19,17 @@
   "macau_keywords": [],
   "macau_max_age_days": 7,
   "macau_max_items": 10,
+  "stheadline_enabled": true,
+  "stheadline_sitemap": "https://www.stheadline.com/sitemap-index.xml",
+  "stheadline_max_items": 10,
+  "stheadline_max_age_days": 3,
+  "stheadline_fetch_summary": true,
+  "stheadline_summary_limit": 30,
+  "stheadline_customs_terms": ["海關", "海关"],
   "notify_when_empty": false,
-  "snippet_chars": 100
+  "snippet_chars": 100,
+  "archive_enabled": true,
+  "archive_dir": "archive",
+  "archive_max_items": 0,
+  "archive_snippet_chars": 300
 }
