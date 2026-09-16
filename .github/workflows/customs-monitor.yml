@@ -3,21 +3,32 @@ name: Customs Monitor
 # 港澳海关查获信息监控：每天香港时间 08:30 / 15:47 / 21:30 各检查一次并推送微信
 # 说明：GitHub Actions 的 cron 使用 UTC 时间，香港时间 = UTC+8
 #
-# 【为什么改成高频触发 + 闸门】
+# 【触发策略：3 个时间点 × 2 次机会 = 每天 6 次】
 # 2026-08-26 起 GitHub 的 schedule 触发大面积失效——要么整个时段不创建 run，
-# 要么延迟数小时。换成非整点分钟也无效，手动 workflow_dispatch 却秒级正常，
+# 要么延迟数小时；换成非整点分钟也无效，而手动 workflow_dispatch 却秒级正常，
 # 属于 GitHub 平台侧故障（githubstatus 仍显示 Actions Operational）。
-# 因此这里不再"赌某一枪打中"，而是：
-#   1) 每 30 分钟触发一次（一天 48 次机会）；
-#   2) 闸门判断"当前应完成的时段是否已完成"——没完成就补跑，已完成就跳过；
-#   3) 内容级去重仍由 seen_urls.json 保证，即使重复执行也不会重复推送同一条新闻。
-# 效果：某个时段被 GitHub 丢掉，后面任意一次触发会自动补上；补上后不再重复。
+# 因此每个时间点都给两次机会：准点一次，1 小时后再来一次，共 6 次。
+#
+#  时段      准点(HK/UTC)        补跑(HK/UTC)
+#  1        08:30 / 00:30       09:30 / 01:30
+#  2        15:47 / 07:47       16:47 / 08:47
+#  3        21:30 / 13:30       22:30 / 14:30
+#
+# 闸门规则（slot_state.json 记录"某天某时段已完成"）：
+#   · 准点跑成功 → 记下该时段 → 1 小时后的补跑看到记录就直接跳过；
+#   · 准点被 GitHub 丢掉 → 补跑发现"该时段没做过" → 顶上，等于补跑；
+#   · 所以每个时段只会在成功后执行一次，不会重复推送。
+# 另外 seen_urls.json 的内容级去重仍在，是第二道保险。
 
 on:
   schedule:
-    - cron: "*/30 * * * *"   # 每 30 分钟一次：准点跑 08:30 / 21:30，并负责一切漏跑时段的补跑
-    - cron: "47 7 * * *"     # 香港时间 15:47（UTC 07:47）准点那一档
-  workflow_dispatch: {}      # 支持在网页上手动点击运行（用于测试）
+    - cron: "30 0 * * *"    # 时段1 准点：香港时间 08:30（UTC 00:30）
+    - cron: "30 1 * * *"    # 时段1 补跑：香港时间 09:30（UTC 01:30，+1 小时）
+    - cron: "47 7 * * *"    # 时段2 准点：香港时间 15:47（UTC 07:47）
+    - cron: "47 8 * * *"    # 时段2 补跑：香港时间 16:47（UTC 08:47，+1 小时）
+    - cron: "30 13 * * *"   # 时段3 准点：香港时间 21:30（UTC 13:30）
+    - cron: "30 14 * * *"   # 时段3 补跑：香港时间 22:30（UTC 14:30，+1 小时）
+  workflow_dispatch: {}     # 支持在网页上手动点击运行（用于测试）
 
 permissions:
   contents: write           # 需要把 seen_urls.json / monitor.log / slot_state.json / archive 写回仓库
@@ -35,7 +46,7 @@ jobs:
       - name: 检出仓库
         uses: actions/checkout@v7
 
-      - name: 补跑闸门（判断本时段是否该跑）
+      - name: 补跑闸门（本时段做过就跳过）
         id: gate
         run: |
           set -euo pipefail
@@ -43,10 +54,13 @@ jobs:
           HK_DATE=$(TZ='Asia/Hong_Kong' date +%F)
           echo "香港时间：$HK_DATE $HK_NOW"
 
-          # 每日目标时段（香港时间），必须按从晚到早排列
+          # 「触发时间 → 所属时段」对照表，必须按时间从晚到早排列
+          # 取当前时间之前最近的那个触发时间，它对应的时段就是本次要负责的时段
           DUE=""
-          for s in 21:30 15:47 08:30; do
-            if [[ "$HK_NOW" > "$s" || "$HK_NOW" == "$s" ]]; then DUE="$s"; break; fi
+          for pair in "22:30 21:30" "21:30 21:30" "16:47 15:47" "15:47 15:47" "09:30 08:30" "08:30 08:30"; do
+            TRIG=${pair% *}
+            SLOT=${pair#* }
+            if [[ "$HK_NOW" > "$TRIG" || "$HK_NOW" == "$TRIG" ]]; then DUE="$SLOT"; break; fi
           done
 
           if [ -z "$DUE" ]; then
@@ -56,10 +70,10 @@ jobs:
           fi
 
           KEY="${HK_DATE}_${DUE}"
-          echo "当前应完成的时段：$KEY"
+          echo "本次负责的时段：$KEY"
 
           if [ -f slot_state.json ] && grep -q "$KEY" slot_state.json; then
-            echo "该时段已完成，本次跳过（不重复推送）。"
+            echo "该时段已完成（准点或补跑已经跑过），本次跳过，不重复推送。"
             echo "run=false" >> "$GITHUB_OUTPUT"
             exit 0
           fi
