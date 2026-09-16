@@ -1,17 +1,26 @@
 name: Customs Monitor
 
-# 港澳海关查获信息监控：每天香港时间 08:30 / 15:47 / 21:30 自动运行并推送微信
+# 港澳海关查获信息监控：每天香港时间 08:30 / 15:47 / 21:30 各检查一次并推送微信
 # 说明：GitHub Actions 的 cron 使用 UTC 时间，香港时间 = UTC+8
+#
+# 【为什么改成高频触发 + 闸门】
+# 2026-08-26 起 GitHub 的 schedule 触发大面积失效——要么整个时段不创建 run，
+# 要么延迟数小时。换成非整点分钟也无效，手动 workflow_dispatch 却秒级正常，
+# 属于 GitHub 平台侧故障（githubstatus 仍显示 Actions Operational）。
+# 因此这里不再"赌某一枪打中"，而是：
+#   1) 每 30 分钟触发一次（一天 48 次机会）；
+#   2) 闸门判断"当前应完成的时段是否已完成"——没完成就补跑，已完成就跳过；
+#   3) 内容级去重仍由 seen_urls.json 保证，即使重复执行也不会重复推送同一条新闻。
+# 效果：某个时段被 GitHub 丢掉，后面任意一次触发会自动补上；补上后不再重复。
 
 on:
   schedule:
-    - cron: "30 0 * * *"    # 香港时间 08:30（UTC 00:30）
-    - cron: "47 7 * * *"    # 香港时间 15:47（UTC 07:47）
-    - cron: "30 13 * * *"   # 香港时间 21:30（UTC 13:30）
-  workflow_dispatch: {}     # 支持在网页上手动点击运行（用于测试）
+    - cron: "*/30 * * * *"   # 每 30 分钟一次：准点跑 08:30 / 21:30，并负责一切漏跑时段的补跑
+    - cron: "47 7 * * *"     # 香港时间 15:47（UTC 07:47）准点那一档
+  workflow_dispatch: {}      # 支持在网页上手动点击运行（用于测试）
 
 permissions:
-  contents: write           # 需要把 seen_urls.json / monitor.log / archive 每日存档写回仓库
+  contents: write           # 需要把 seen_urls.json / monitor.log / slot_state.json / archive 写回仓库
 
 concurrency:
   group: customs-monitor
@@ -26,12 +35,47 @@ jobs:
       - name: 检出仓库
         uses: actions/checkout@v7
 
+      - name: 补跑闸门（判断本时段是否该跑）
+        id: gate
+        run: |
+          set -euo pipefail
+          HK_NOW=$(TZ='Asia/Hong_Kong' date +%H:%M)
+          HK_DATE=$(TZ='Asia/Hong_Kong' date +%F)
+          echo "香港时间：$HK_DATE $HK_NOW"
+
+          # 每日目标时段（香港时间），必须按从晚到早排列
+          DUE=""
+          for s in 21:30 15:47 08:30; do
+            if [[ "$HK_NOW" > "$s" || "$HK_NOW" == "$s" ]]; then DUE="$s"; break; fi
+          done
+
+          if [ -z "$DUE" ]; then
+            echo "尚未到当天第一个时段（08:30），本次跳过。"
+            echo "run=false" >> "$GITHUB_OUTPUT"
+            exit 0
+          fi
+
+          KEY="${HK_DATE}_${DUE}"
+          echo "当前应完成的时段：$KEY"
+
+          if [ -f slot_state.json ] && grep -q "$KEY" slot_state.json; then
+            echo "该时段已完成，本次跳过（不重复推送）。"
+            echo "run=false" >> "$GITHUB_OUTPUT"
+            exit 0
+          fi
+
+          echo "该时段尚未完成 → 执行抓取。"
+          echo "run=true" >> "$GITHUB_OUTPUT"
+          echo "slot_key=${KEY}" >> "$GITHUB_OUTPUT"
+
       - name: 安装 Python
+        if: steps.gate.outputs.run == 'true'
         uses: actions/setup-python@v7
         with:
           python-version: "3.11"
 
       - name: 检查推送密钥是否已配置
+        if: steps.gate.outputs.run == 'true'
         env:
           SERVERCHAN_SENDKEY: ${{ secrets.SERVERCHAN_SENDKEY }}
           PUSHPLUS_TOKEN: ${{ secrets.PUSHPLUS_TOKEN }}
@@ -48,18 +92,27 @@ jobs:
           fi
 
       - name: 运行监控脚本
+        if: steps.gate.outputs.run == 'true'
         env:
           SERVERCHAN_SENDKEY: ${{ secrets.SERVERCHAN_SENDKEY }}
           PUSHPLUS_TOKEN: ${{ secrets.PUSHPLUS_TOKEN }}
         run: python hk_customs_monitor.py
 
+      - name: 标记本时段已完成（脚本成功后才写）
+        if: success() && steps.gate.outputs.run == 'true'
+        run: |
+          printf '{\n  "last_completed_slot": "%s",\n  "updated_at": "%s"\n}\n' \
+            "${{ steps.gate.outputs.slot_key }}" \
+            "$(TZ='Asia/Hong_Kong' date '+%F %T')" > slot_state.json
+          cat slot_state.json
+
       - name: 保存已推送记录与每日存档（写回仓库）
-        if: always()
+        if: always() && steps.gate.outputs.run == 'true'
         continue-on-error: true
         run: |
           git config user.name "github-actions[bot]"
           git config user.email "github-actions[bot]@users.noreply.github.com"
-          git add seen_urls.json monitor.log archive 2>/dev/null || true
+          git add seen_urls.json monitor.log archive slot_state.json 2>/dev/null || true
           if git diff --cached --quiet; then
             echo "无状态变化，跳过提交"
           else
@@ -70,7 +123,7 @@ jobs:
           fi
 
       - name: 上传运行日志与每日存档（便于排查/下载）
-        if: always()
+        if: always() && steps.gate.outputs.run == 'true'
         uses: actions/upload-artifact@v7
         with:
           name: monitor-log-${{ github.run_number }}
