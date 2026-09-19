@@ -1,19 +1,19 @@
 name: Customs Monitor
 
-# 港澳海关查获信息监控：每天香港时间 07:37 / 15:47 / 21:30 各检查一次并推送微信
+# 港澳海关查获信息监控：默认每天香港时间 07:37 / 15:47 / 21:30 各检查一次并推送微信
 # 说明：GitHub Actions 的 cron 使用 UTC 时间，香港时间 = UTC+8
 #
-# 【触发策略：每小时 :17 分检查一次（HK 08:17 ~ 23:17，共 16 次/天）】
-# 不再使用固定准点 + 补跑的 2 次机制，改为每小时扫一次：
-#   · 闸门找当天最早一个「已过时点但尚未完成」的时段；
-#   · 有 → 执行抓取并标记完成；
-#   · 无 → 秒退跳过（不消耗实际运行时间）。
-# 每个时段的机会窗口：
-#   07:37 → 08:17~15:17（8 次）
-#   15:47 → 16:17~21:17（6 次）
-#   21:30 → 22:17~23:17（2 次）
+# 【推送时间三变量（Settings → Variables 里改即可，无需改代码/commit）】
+#   PUSH_TZ     时区，默认 Asia/Hong_Kong
+#   PUSH_TIMES  逗号分隔 HH:MM（按时区先后顺序），默认 "07:37,15:47,21:30"
+#   PUSH_DAYS   星期过滤，cron 风格 0-6（0=周日），默认 * 表示每天
 #
-# slot_state.json 记录当天所有已完成时段（多 key），grep 判断。
+# 【触发策略：每小时 :17 分检查一次（默认 HK 08:17 ~ 23:17，共 16 次/天）】
+#   · 闸门先找「今天」最早一个「已过时点但尚未完成」的时段 → 执行抓取并标记完成；
+#   · 今天没有待跑的 → 补「昨天」遗漏的时段（跨天兜底，防 GitHub 吞 cron）；
+#   · 都没有 → 秒退跳过（不消耗实际运行时间）。
+#
+# slot_state.json 记录已完成时段（多 key：{日期}_{HH:MM}），grep 判断。
 # seen_urls.json 的内容级去重仍在，是第二道保险。
 
 on:
@@ -37,34 +37,84 @@ jobs:
       - name: 检出仓库
         uses: actions/checkout@v7
 
-      - name: 补跑闸门（找最早未完成的时段）
+      - name: 补跑闸门（找最早未完成时段，跨天兜底）
         id: gate
+        env:
+          PUSH_TZ: ${{ vars.PUSH_TZ }}
+          PUSH_TIMES: ${{ vars.PUSH_TIMES }}
+          PUSH_DAYS: ${{ vars.PUSH_DAYS }}
         run: |
           set -euo pipefail
-          HK_NOW=$(TZ='Asia/Hong_Kong' date +%H:%M)
-          HK_DATE=$(TZ='Asia/Hong_Kong' date +%F)
-          echo "香港时间：$HK_DATE $HK_NOW"
 
-          DUE=""
-          for SLOT in "07:37" "15:47" "21:30"; do
-            [[ "$HK_NOW" < "$SLOT" ]] && continue
-            KEY="${HK_DATE}_${SLOT}"
-            if [ ! -f slot_state.json ] || ! grep -q "$KEY" slot_state.json; then
-              DUE="$SLOT"
-              break
-            fi
-          done
+          # 推送时间三变量（Settings → Variables 改，无需改代码/commit）：
+          #   PUSH_TZ     时区，默认 Asia/Hong_Kong
+          #   PUSH_TIMES  逗号分隔 HH:MM（按时区先后顺序），默认 "07:37,15:47,21:30"
+          #   PUSH_DAYS   星期过滤，cron 风格 0-6（0=周日），默认 * 表示每天
+          TZ_VAL="${PUSH_TZ:-Asia/Hong_Kong}"
+          TIMES_VAL="${PUSH_TIMES:-07:37,15:47,21:30}"
+          DAYS_VAL="${PUSH_DAYS:-*}"
 
-          if [ -z "$DUE" ]; then
-            echo "所有已过时段均已完成，跳过。"
+          NOW=$(TZ="$TZ_VAL" date +%H:%M)
+          TODAY=$(TZ="$TZ_VAL" date +%F)
+          YESTERDAY=$(TZ="$TZ_VAL" date -d 'yesterday' +%F)
+          echo "时区=$TZ_VAL 今天=$TODAY($NOW) 昨天=$YESTERDAY"
+          echo "PUSH_TIMES='$TIMES_VAL' PUSH_DAYS='$DAYS_VAL'"
+
+          # 某天是否被 PUSH_DAYS 允许（* / 单值 / a-b / 逗号组合；0=周日）
+          day_allowed() {
+            local d="$1" dow part s e
+            dow=$(TZ="$TZ_VAL" date -d "$d" +%w)
+            if [ "$DAYS_VAL" = "*" ]; then return 0; fi
+            local IFS=','
+            local -a PARTS=()
+            read -ra PARTS <<< "$DAYS_VAL"
+            for part in "${PARTS[@]}"; do
+              part="${part// /}"
+              if [[ "$part" == *-* ]]; then
+                s="${part%-*}"; e="${part#*-}"
+                if [ "$dow" -ge "$s" ] && [ "$dow" -le "$e" ]; then return 0; fi
+              elif [ "$dow" = "$part" ]; then
+                return 0
+              fi
+            done
+            return 1
+          }
+
+          # 已完成判断（slot_state.json 多 key：{日期}_{HH:MM}）
+          completed() {
+            local key="$1"
+            [ -f slot_state.json ] && grep -q "$key" slot_state.json
+          }
+
+          IFS=',' read -ra SLOTS <<< "$TIMES_VAL"
+
+          # 今天优先（保持准点），昨天作跨天兜底（只补昨天遗漏的时段）
+          DUE_KEY=""
+          if day_allowed "$TODAY"; then
+            for SLOT in "${SLOTS[@]}"; do
+              SLOT="${SLOT// /}"
+              if [[ "$NOW" < "$SLOT" ]]; then continue; fi
+              KEY="${TODAY}_${SLOT}"
+              if ! completed "$KEY"; then DUE_KEY="$KEY"; break; fi
+            done
+          fi
+          if [ -z "$DUE_KEY" ] && day_allowed "$YESTERDAY"; then
+            for SLOT in "${SLOTS[@]}"; do
+              SLOT="${SLOT// /}"
+              KEY="${YESTERDAY}_${SLOT}"
+              if ! completed "$KEY"; then DUE_KEY="$KEY"; break; fi
+            done
+          fi
+
+          if [ -z "$DUE_KEY" ]; then
+            echo "所有已过时段均已完成（含昨天兜底），跳过。"
             echo "run=false" >> "$GITHUB_OUTPUT"
             exit 0
           fi
 
-          KEY="${HK_DATE}_${DUE}"
-          echo "补跑时段：$KEY"
+          echo "待跑时段：$DUE_KEY"
           echo "run=true" >> "$GITHUB_OUTPUT"
-          echo "slot_key=${KEY}" >> "$GITHUB_OUTPUT"
+          echo "slot_key=${DUE_KEY}" >> "$GITHUB_OUTPUT"
 
       - name: 安装 Python
         if: steps.gate.outputs.run == 'true'
