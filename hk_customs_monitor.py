@@ -18,6 +18,7 @@
 """
 
 import argparse
+import email.utils
 import html
 import json
 import os
@@ -28,7 +29,7 @@ import sys
 import time
 import urllib.parse
 import urllib.request
-from datetime import datetime, timedelta
+from datetime import datetime, timedelta, timezone
 
 # ---------------------------------------------------------------------------
 # 常量
@@ -61,6 +62,18 @@ MACAU_RANGE_BYTES = 600000
 #   故改用官方新闻 sitemap —— 含最近约 3 天的全部文章（标题 + 发布时间 + 链接），
 #   文章 URL 的 slug 就是标题本身。robots.txt 已声明该 sitemap，属允许抓取范围。
 STHEADLINE_SITEMAP = "https://www.stheadline.com/sitemap-index.xml"
+
+# 香港电台（RTHK）：官方全文 RSS（繁体）。订阅入口 https://news.rthk.hk/rthk/ch/rss.htm
+#   可达性：RTHK 对大陆出口是全域名阻断的（本机、国内云函数都抓不到），只有境外
+#   节点（GitHub Actions）能抓 —— 所以本来源实际只在 Actions 上生效；本机运行时
+#   它必然失败，但按「单个来源失败不影响其他来源」的设计，其余来源照常推送。
+#   窗口：即时新闻频道一次只回约 20 条（约覆盖最近 3 小时），属快照式补充；
+#   其余频道可按同样格式自行加进 config.json 的 rthk_urls。
+RTHK_URLS = [
+    "https://rthk.hk/rthk/news/rss/c_expressnews_clocal.xml",   # 即時新聞：本地
+]
+
+HK_TZ = timezone(timedelta(hours=8))   # RTHK 的 pubDate 按香港时间解释
 
 DEFAULT_CONFIG = {
     # ---- 推送渠道（二选一或都填）----
@@ -103,6 +116,12 @@ DEFAULT_CONFIG = {
     "stheadline_fetch_summary": True,   # 抓文章页 og:description 作为一句话摘要
     "stheadline_summary_limit": 30,     # 最多为多少篇候选文章抓摘要（控制耗时）
     "stheadline_customs_terms": ["海關", "海关"],   # 判定「海关相关」的主题词
+    # ---- 香港电台（RTHK）----
+    "rthk_enabled": True,          # 是否抓取香港电台官方 RSS
+    "rthk_urls": RTHK_URLS,        # 要抓的 RSS 列表（可自行加 greaterchina / cinternational / cfinance）
+    "rthk_max_age_days": 2,        # 香港电台：只保留最近 N 天发布的新闻
+    "rthk_max_items": 10,          # 香港电台：单次推送最多多少条
+    "rthk_snippet_chars": 500,     # 香港电台：从 RSS 正文截取多少字作为摘要
     # ---- 推送行为 ----
     "notify_when_empty": False,    # 本次没有新内容时是否也推送一条「今日无更新」
     "snippet_chars": 100,          # 每条摘要截取多少字
@@ -577,6 +596,119 @@ def collect_stheadline(cfg, seen):
 
 
 # ---------------------------------------------------------------------------
+# 香港电台（RTHK）官方 RSS
+# ---------------------------------------------------------------------------
+
+def unwrap_cdata(s):
+    """去掉 CDATA 包裹并去空白。"""
+    s = (s or "").strip()
+    m = re.match(r"^<!\[CDATA\[(.*?)\]\]>$", s, re.S)
+    return m.group(1).strip() if m else s
+
+
+def parse_rthk_date(s):
+    """RSS 的 pubDate → 'YYYY-MM-DD'（香港时间）。解析不了返回空串。"""
+    s = (s or "").strip()
+    if not s:
+        return ""
+    # 常见形式：Fri, 02 Oct 2026 12:35:15 +0800
+    try:
+        dt = email.utils.parsedate_to_datetime(s)
+        if dt is not None:
+            if dt.tzinfo is None:
+                dt = dt.replace(tzinfo=HK_TZ)
+            return dt.astimezone(HK_TZ).strftime("%Y-%m-%d")
+    except (TypeError, ValueError):
+        pass
+    # 兜底：任何含 2026-10-02 / 2026/10/2 的写法
+    m = re.search(r"(\d{4})[-/](\d{1,2})[-/](\d{1,2})", s)
+    if m:
+        return "%04d-%02d-%02d" % (int(m.group(1)), int(m.group(2)), int(m.group(3)))
+    return ""
+
+
+def parse_rthk_rss(xml):
+    """解析 RTHK 官方 RSS，返回 [{url, title, snippet, date}]。
+
+    官方 feed 的行内没有 <link>，文章地址放在 <guid> 里（与 RSSHub 的实现一致），
+    所以优先取 guid；正文全文在 <description> 里。
+    """
+    out = []
+    for block in re.findall(r"<item[ >](.*?)</item>", xml, re.S):
+        m_title = re.search(r"<title>(.*?)</title>", block, re.S)
+        m_url = re.search(r"<guid[^>]*>(.*?)</guid>", block, re.S) or \
+            re.search(r"<link>(.*?)</link>", block, re.S)
+        if not (m_title and m_url):
+            continue
+        title = clean_text(unwrap_cdata(m_title.group(1)))
+        m_desc = re.search(r"<description>(.*?)</description>", block, re.S)
+        snippet = clean_snippet(
+            clean_text(unwrap_cdata(m_desc.group(1))) if m_desc else "", title
+        )
+        snippet = re.sub(r"\s*編輯：\S+\s*$", "", snippet)   # 去掉「編輯：xxx」尾注
+        m_pub = re.search(r"<pubDate>(.*?)</pubDate>", block, re.S)
+        out.append(
+            {
+                "url": unwrap_cdata(m_url.group(1)),
+                "title": title,
+                "snippet": snippet,
+                "date": parse_rthk_date(unwrap_cdata(m_pub.group(1))) if m_pub else "",
+            }
+        )
+    return out
+
+
+def collect_rthk(cfg, seen):
+    """抓取香港电台官方 RSS，按共用关键词过滤，返回新内容列表。"""
+    urls = cfg.get("rthk_urls") or RTHK_URLS
+    keywords = cfg.get("keywords") or DEFAULT_CONFIG["keywords"]
+    max_age = cfg.get("rthk_max_age_days", 2)
+    snip_chars = cfg.get("rthk_snippet_chars", 500)
+    cutoff = datetime.now().date() - timedelta(days=max_age)
+
+    entries = []
+    feeds_ok = 0
+    for url in urls:
+        try:
+            xml = fetch_page(url, max_tries=3)
+            items = parse_rthk_rss(xml)
+            feeds_ok += 1
+            log("香港电台: %s 解析到 %d 条" % (url.rsplit("/", 1)[-1], len(items)))
+            entries.extend(items)
+        except Exception as e:
+            log("香港电台: %s 抓取失败: %s" % (url, e))
+    if not feeds_ok:
+        raise RuntimeError("全部 RSS 均抓取失败")
+
+    # 同一条新闻可能同时出现在多个频道，先按链接去重（保留先出现的）
+    uniq = {}
+    for e in entries:
+        uniq.setdefault(e["url"], e)
+    entries = list(uniq.values())
+    log("香港电台: 合计 %d 条（按链接去重后）" % len(entries))
+
+    filtered = []
+    for e in entries:
+        e["snippet"] = e["snippet"][:snip_chars]
+        if not hit_keywords(e, keywords):
+            continue
+        try:
+            d = datetime.strptime(e["date"], "%Y-%m-%d").date()
+        except ValueError:
+            d = None
+        if d is not None and d < cutoff:
+            continue
+        e["_date_obj"] = d or datetime.now().date()
+        filtered.append(e)
+    log("香港电台: 命中关键词 %d 条" % len(filtered))
+
+    filtered.sort(key=lambda r: r["_date_obj"], reverse=True)
+    new_items = [r for r in filtered if r["url"] not in seen]
+    log("香港电台: 未推送过的新内容 %d 条" % len(new_items))
+    return new_items
+
+
+# ---------------------------------------------------------------------------
 # 推送
 # ---------------------------------------------------------------------------
 
@@ -858,6 +990,7 @@ SECTION_LIMIT_KEYS = {
     "香港海关": "max_items",
     "澳门海关": "macau_max_items",
     "星岛日报": "stheadline_max_items",
+    "香港电台": "rthk_max_items",
 }
 
 
@@ -974,6 +1107,20 @@ def main():
                 log("星岛日报抓取失败: %s" % e)
         else:
             log("星岛日报已停用（stheadline_enabled=false）")
+
+        # ---- 香港电台（RTHK）----
+        if cfg.get("rthk_enabled", True):
+            source_total += 1
+            try:
+                rthk_new = collect_rthk(cfg, seen)
+                all_new.extend(rthk_new)
+                if rthk_new:
+                    sections.append(("香港电台", rthk_new))
+            except Exception as e:
+                source_failed += 1
+                log("香港电台抓取失败: %s" % e)
+        else:
+            log("香港电台已停用（rthk_enabled=false）")
 
         log("合计未推送过的新内容: %d 条" % len(all_new))
 
