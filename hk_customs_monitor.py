@@ -42,6 +42,13 @@ LOCK_PATH = os.path.join(BASE_DIR, "monitor.lock")   # 并发互斥锁（防止�
 ARCHIVE_DIR = os.path.join(BASE_DIR, "archive")      # 每日 markdown 存档目录
 ARCHIVE_INDEX = "index.md"                           # 存档目录索引文件名
 
+# ---- 百度新闻（2026-11-07 新增：作为「内地海关」的发现源，跟星岛日报同级）----
+# 实测在 GitHub runner 上可用：HTTP 200、无验证码、能拿到全文。
+# 注意只能用 www.baidu.com 这个入口；m.baidu.com 会弹验证码。
+# rtt=4 = 按时间排序（rtt=1 会返回几个月前的旧闻）。
+BAIDU_NEWS_URL = ("https://www.baidu.com/s?tn=news&rtt=4&bsst=1&cl=2"
+                  "&wd=%s&medium=0")
+
 SEARCH_URL = (
     "https://www.search.gov.hk/result?ui_lang=zh-hk&proxystylesheet=home_adv_frontend"
     "&output=xml_no_dtd&ui_charset=utf-8&a_submit=true&query=%E6%B5%B7%E5%85%B3"
@@ -63,14 +70,28 @@ MACAU_RANGE_BYTES = 600000
 #   文章 URL 的 slug 就是标题本身。robots.txt 已声明该 sitemap，属允许抓取范围。
 STHEADLINE_SITEMAP = "https://www.stheadline.com/sitemap-index.xml"
 
-# 香港电台（RTHK）：官方全文 RSS（繁体）。订阅入口 https://news.rthk.hk/rthk/ch/rss.htm
+# 香港电台（RTHK）：优先走官方「全文搜索 API」，官方 RSS 作为兜底。
 #   可达性：RTHK 对大陆出口是全域名阻断的（本机、国内云函数都抓不到），只有境外
 #   节点（GitHub Actions）能抓 —— 所以本来源实际只在 Actions 上生效；本机运行时
 #   它必然失败，但按「单个来源失败不影响其他来源」的设计，其余来源照常推送。
-#   窗口：即时新闻频道一次只回约 20 条（约覆盖最近 3 小时），属快照式补充；
-#   其余频道可按同样格式自行加进 config.json 的 rthk_urls。
+#
+#   为什么改用搜索 API：官方即时新闻 RSS 是**快照式、硬上限 20 条**
+#   （实测 2026-10-02 的 c_expressnews_clocal.xml 只有 20 条，仅覆盖约 3.5 小时），
+#   一条新闻发布后若没在窗口内被扫到就**永久抓不到**（RSS 不保留旧的）。
+#   而 RTHK 官网搜索后端是全量检索，纯 GET 返回 JSON（不需要 JS），能找到任意历史新闻：
+#       GET https://websearch.rthk.hk/api/search/page?query=<关键词>&limit=100&lang=tc
+#     → {"count":N,"next":"/search/page?...","result":[{title,url,date,body,media_type},...]}
+#   实测要点：
+#     · 搜索词参数名是 query（用 q= / keyword= 会被忽略，count 变成 10000）
+#     · limit 生效，实测最大可用 100；翻页用响应里的 next（或 start= 偏移）
+#     · 日期过滤参数（start_date/date_from/from&to/sort/order）**全部无效**
+#       → 只能取回后在本地按 result[].date 过滤
+#     · 结果里混有电视/电台节目页，需按 URL 只保留新闻站文章（news.rthk.hk + /k2/）
+#   官方 RSS 仍保留在 rthk_urls，搜索 API 失败时自动回落，保证不会全挂。
+RTHK_SEARCH_URL = "https://websearch.rthk.hk/api/search/page"
+
 RTHK_URLS = [
-    "https://rthk.hk/rthk/news/rss/c_expressnews_clocal.xml",   # 即時新聞：本地
+    "https://rthk.hk/rthk/news/rss/c_expressnews_clocal.xml",   # 即時新聞：本地（兜底）
 ]
 
 HK_TZ = timezone(timedelta(hours=8))   # RTHK 的 pubDate 按香港时间解释
@@ -116,12 +137,27 @@ DEFAULT_CONFIG = {
     "stheadline_fetch_summary": True,   # 抓文章页 og:description 作为一句话摘要
     "stheadline_summary_limit": 30,     # 最多为多少篇候选文章抓摘要（控制耗时）
     "stheadline_customs_terms": ["海關", "海关"],   # 判定「海关相关」的主题词
+    # ---- 百度新闻（内地海关查发，2026-11-07 新增）----
+    "baidu_enabled": True,         # 是否抓取百度新闻
+    # rtt=4 是「按时间排序」；这几个词的实测产出最好（后两个更贴近官方通报措辞）
+    "baidu_queries": ["海关 查获", "海关 截获", "海关 缉私 查获", "海关 立案 走私"],
+    "baidu_max_items": 10,         # 内地海关：单次推送最多多少条
+    "baidu_max_age_days": 3,       # 只取最近 N 天
+    "baidu_fetch_fulltext": True,  # 抓原文正文（实测多数站点在 runner 上可抓）
+    "baidu_fulltext_chars": 3000,  # 单条正文上限
+    "baidu_max_fetch_pages": 20,   # 最多打开多少篇原文来确认发布时间
+    "baidu_fulltext_limit": 8,     # 兼容旧配置（现已由 baidu_max_fetch_pages 取代）
     # ---- 香港电台（RTHK）----
-    "rthk_enabled": True,          # 是否抓取香港电台官方 RSS
-    "rthk_urls": RTHK_URLS,        # 要抓的 RSS 列表（可自行加 greaterchina / cinternational / cfinance）
+    "rthk_enabled": True,          # 是否抓取香港电台
+    "rthk_search_enabled": True,   # 优先用官方全文搜索 API（全量检索，不受 RSS 20 条快照限制）
+    "rthk_search_url": RTHK_SEARCH_URL,   # RTHK 搜索后端
+    "rthk_search_limit": 100,      # 每个搜索词取回多少条（实测上限 100）
+    "rthk_search_terms": ["海關"],  # 搜索词：只搜「海關」（留空 = 沿用上面的 keywords）
+    "rthk_require_terms": ["檢獲", "截獲", "走私"],   # 文章必须含其中之一才收录（滤掉无关新闻）
+    "rthk_urls": RTHK_URLS,        # 兜底：官方 RSS 列表（搜索 API 失败时回落）
     "rthk_max_age_days": 2,        # 香港电台：只保留最近 N 天发布的新闻
     "rthk_max_items": 10,          # 香港电台：单次推送最多多少条
-    "rthk_snippet_chars": 500,     # 香港电台：从 RSS 正文截取多少字作为摘要
+    "rthk_snippet_chars": 500,     # 香港电台：正文截取多少字作为摘要
     # ---- 推送行为 ----
     "notify_when_empty": False,    # 本次没有新内容时是否也推送一条「今日无更新」
     "snippet_chars": 100,          # 每条摘要截取多少字
@@ -130,6 +166,13 @@ DEFAULT_CONFIG = {
     "archive_dir": "archive",      # 存档目录（相对脚本所在目录；填绝对路径也可以）
     "archive_max_items": 0,        # 每个来源每天最多存档多少条（0 = 不限；推送只显示前 N 条，存档保留全部）
     "archive_snippet_chars": 300,  # 存档里每条摘要截取多少字（比推送长，方便日后回看）
+    # ---- 正文全文 ----
+    "fulltext_enabled": True,      # 是否抓取并保存正文全文（存档每条给「全文」，抓不到才退回「摘要」）
+    "fulltext_chars": 2000,        # 每条全文最多保留多少字（0 = 不限，有多少存多少）
+    "fulltext_fetch_limit": 20,    # 每个来源单次最多抓多少条详情页全文（控制耗时；澳门/星岛不耗额外请求）
+    "push_fulltext": True,         # 推送里也带全文（有全文就不再给摘要）
+    "push_fulltext_chars": 0,      # 推送里每条全文最多多少字（0 = 沿用 fulltext_chars）
+    "push_max_bytes": 30000,       # 整条推送的 UTF-8 字节上限（0 = 不限）。Server酱 desp 上限 32KB，留余量
 }
 
 # ---------------------------------------------------------------------------
@@ -378,6 +421,7 @@ def collect_hk(cfg, seen):
     dated.sort(key=lambda r: r["_date_obj"], reverse=True)
     new_items = [r for r in dated if r["url"] not in seen]
     log("香港: 未推送过的新内容 %d 条" % len(new_items))
+    attach_fulltext(cfg, new_items, "hk")
     return new_items
 
 
@@ -477,6 +521,7 @@ def collect_macau(cfg, seen):
             out.append(it)
     out.sort(key=lambda r: r["_date_obj"], reverse=True)
     log("澳门: 符合标签/日期且未推送过 %d 条" % len(out))
+    attach_fulltext(cfg, out, "macau")
     return out
 
 
@@ -517,8 +562,13 @@ def parse_stheadline_sitemap(xml):
     return out
 
 
-def fetch_article_summary(url, timeout=20):
-    """抓文章页的 og:description 作为一句话摘要；失败返回空串（不影响主流程）。"""
+def fetch_article_detail(url, timeout=20):
+    """抓星岛文章页，返回 (一句话摘要, 正文全文)；失败返回 ("", "")，不影响主流程。
+
+    摘要取 og:description（拿不到再用 <meta name="description">）；
+    全文取 JSON-LD 的 articleBody —— 星岛可见的 .content-body 容器只有导语，
+    完整正文放在 <script type="application/ld+json"> 的结构化数据里。
+    """
     try:
         req = urllib.request.Request(
             encode_url(url),
@@ -533,10 +583,16 @@ def fetch_article_summary(url, timeout=20):
         m = re.search(r'<meta property="og:description" content="(.*?)"', page, re.S)
         if not m:
             m = re.search(r'<meta name="description" content="(.*?)"', page, re.S)
-        return clean_text(m.group(1)) if m else ""
+        summary = clean_text(m.group(1)) if m else ""
+        return summary, extract_stheadline_body(page)
     except Exception as e:
-        log("  星岛摘要抓取失败（%s）: %s" % (url[-40:], e))
-        return ""
+        log("  星岛文章页抓取失败（%s）: %s" % (url[-40:], e))
+        return "", ""
+
+
+def fetch_article_summary(url, timeout=20):
+    """兼容旧调用：只取一句话摘要。"""
+    return fetch_article_detail(url, timeout=timeout)[0]
 
 
 def collect_stheadline(cfg, seen):
@@ -576,7 +632,7 @@ def collect_stheadline(cfg, seen):
 
     candidates.sort(key=lambda e: (not title_hit(e), -e["_date_obj"].toordinal()))
 
-    # 3) 抓摘要（数量有上限，控制耗时），再按「标题 + 摘要」判定关键词
+    # 3) 抓摘要 + 正文全文（数量有上限，控制耗时），再按「标题 + 摘要」判定关键词
     fetch_summary = cfg.get("stheadline_fetch_summary", True)
     summary_limit = cfg.get("stheadline_summary_limit", 30)
     picked = []
@@ -584,7 +640,8 @@ def collect_stheadline(cfg, seen):
         if not fetch_summary:
             e["snippet"] = e.get("tags", "")
         elif i < summary_limit:
-            e["snippet"] = fetch_article_summary(e["url"])
+            # 同一份页面同时取出摘要与全文，不额外增加请求
+            e["snippet"], e["_fulltext"] = fetch_article_detail(e["url"])
         else:
             e["snippet"] = ""
         if hit_keywords(e, keywords):
@@ -592,6 +649,7 @@ def collect_stheadline(cfg, seen):
 
     picked.sort(key=lambda r: r["_date_obj"], reverse=True)
     log("星岛: 命中共用关键词 %d 条" % len(picked))
+    attach_fulltext(cfg, picked, "stheadline")
     return picked
 
 
@@ -689,6 +747,7 @@ def collect_rthk(cfg, seen):
 
     filtered = []
     for e in entries:
+        e["_fulltext"] = e["snippet"]        # RSS <description> 即正文全文，先存下（下一行会截断）
         e["snippet"] = e["snippet"][:snip_chars]
         if not hit_keywords(e, keywords):
             continue
@@ -705,7 +764,597 @@ def collect_rthk(cfg, seen):
     filtered.sort(key=lambda r: r["_date_obj"], reverse=True)
     new_items = [r for r in filtered if r["url"] not in seen]
     log("香港电台: 未推送过的新内容 %d 条" % len(new_items))
+    attach_fulltext(cfg, new_items, "rthk")
     return new_items
+
+
+def parse_rthk_api_date(s):
+    """搜索 API 的 date（如 '2026-10-02T13:35:00Z'）→ 'YYYY-MM-DD'。解析不了返回空串。"""
+    m = re.match(r"(\d{4})-(\d{1,2})-(\d{1,2})", (s or "").strip())
+    if not m:
+        return ""
+    return "%04d-%02d-%02d" % (int(m.group(1)), int(m.group(2)), int(m.group(3)))
+
+
+def parse_rthk_search_json(body):
+    """解析 RTHK 搜索 API 的 JSON，返回 [{url, title, snippet, date, media_type}]。
+
+    响应结构：
+        {"count":N,"limit":M,"start":K,"next":"/search/page?...",
+         "result":[{"title":..,"url":..,"date":..,"body":[..],"media_type":..}, ...]}
+    标题含 <span class="highlight"> 高亮标签，需清洗；尾部 " - RTHK" 后缀也去掉。
+    """
+    try:
+        data = json.loads(body)
+    except ValueError:
+        return []
+    out = []
+    for it in data.get("result") or []:
+        url = (it.get("url") or "").strip()
+        if not url:
+            continue
+        title = clean_text(re.sub(r"<[^>]+>", "", it.get("title") or ""))
+        title = re.sub(r"\s*-\s*RTHK\s*$", "", title).strip()
+        bodies = it.get("body") or []
+        raw_snip = " ".join([b for b in bodies if isinstance(b, str)])
+        snippet = clean_snippet(clean_text(raw_snip), title)
+        out.append(
+            {
+                "url": url,
+                "title": title,
+                "snippet": snippet,
+                "date": parse_rthk_api_date(it.get("date")),
+                "media_type": (it.get("media_type") or "").lower(),
+            }
+        )
+    return out
+
+
+def collect_rthk_search(cfg, seen):
+    """用 RTHK 官方全文搜索 API 抓取（全量检索，不受 RSS 20 条快照限制）。
+
+    对每个搜索词请求一次 API（默认只搜「海關」）。
+    过滤链：只要新闻站文章页 → 有可解析日期且在 N 天内 →
+            文章必须含 檢獲/截獲/走私 之一（滤掉拘捕、车祸等无关新闻）→ seen 去重。
+    """
+    base_url = cfg.get("rthk_search_url") or RTHK_SEARCH_URL
+    terms = cfg.get("rthk_search_terms") or cfg.get("keywords") or DEFAULT_CONFIG["keywords"]
+    require_terms = cfg.get("rthk_require_terms") or DEFAULT_CONFIG["rthk_require_terms"]
+    try:
+        limit = int(cfg.get("rthk_search_limit", 100) or 100)
+    except (TypeError, ValueError):
+        limit = 100
+    max_age = cfg.get("rthk_max_age_days", 2)
+    snip_chars = cfg.get("rthk_snippet_chars", 500)
+    cutoff = datetime.now().date() - timedelta(days=max_age)
+
+    entries = []
+    ok = 0
+    for term in terms:
+        url = "%s?%s" % (
+            base_url,
+            urllib.parse.urlencode({"query": term, "limit": str(limit), "lang": "tc"}),
+        )
+        try:
+            body = fetch_page(url, max_tries=3, timeout=30)
+            items = parse_rthk_search_json(body)
+            ok += 1
+            log("香港电台(搜索): %s 返回 %d 条" % (term, len(items)))
+            entries.extend(items)
+        except Exception as e:
+            log("香港电台(搜索): %s 请求失败: %s" % (term, e))
+        time.sleep(0.5)
+    if not ok:
+        raise RuntimeError("搜索 API 全部请求失败")
+
+    # 多个搜索词会命中同一篇，先按链接去重
+    uniq = {}
+    for e in entries:
+        uniq.setdefault(e["url"], e)
+    entries = list(uniq.values())
+    log("香港电台(搜索): 合计 %d 条（按链接去重后）" % len(entries))
+
+    filtered = []
+    for e in entries:
+        # 只要新闻站的文章页，排除电视/电台节目页与「新闻重温」等归档页
+        if "news.rthk.hk" not in e["url"] or "/k2/" not in e["url"]:
+            continue
+        try:
+            d = datetime.strptime(e["date"], "%Y-%m-%d").date()
+        except ValueError:
+            continue
+        if d < cutoff:
+            continue
+        e["_fulltext"] = e["snippet"]        # 搜索 API 的 body 即正文全文，先存下（下一行会截断）
+        e["snippet"] = e["snippet"][:snip_chars]
+        hay = e["title"] + " " + e.get("snippet", "")
+        if not any(t in hay for t in require_terms):
+            continue
+        e["_date_obj"] = d
+        filtered.append(e)
+    log("香港电台(搜索): 含「%s」且在 %d 天内 %d 条" % ("/".join(require_terms), max_age, len(filtered)))
+
+    filtered.sort(key=lambda r: r["_date_obj"], reverse=True)
+    new_items = [r for r in filtered if r["url"] not in seen]
+    log("香港电台(搜索): 未推送过的新内容 %d 条" % len(new_items))
+    attach_fulltext(cfg, new_items, "rthk")
+    return new_items
+
+
+def collect_rthk_all(cfg, seen):
+    """RTHK 采集入口：优先官方全文搜索 API，失败则回落官方 RSS（快照）。"""
+    if cfg.get("rthk_search_enabled", True):
+        try:
+            return collect_rthk_search(cfg, seen)
+        except Exception as e:
+            log("香港电台: 搜索 API 失败（%s），回落到官方 RSS" % e)
+    return collect_rthk(cfg, seen)
+
+
+# ---------------------------------------------------------------------------
+# 百度新闻（内地海关查发）—— 2026-11-07 新增，跟星岛日报同级
+# ---------------------------------------------------------------------------
+
+BAIDU_NAV_NOISE = ("百度一下", "百度首页", "登录", "搜索", "复制", "查看更多",
+                   "相关搜索", "展开全文", "百度新闻")
+
+# 百度对 UA/Referer 很敏感：fetch_page 用的是极简 UA，实测返回的页面里
+# 一条 h3 结果都没有（解析到 0 条）。必须用完整浏览器头 + Referer。
+BAIDU_UA = ("Mozilla/5.0 (Windows NT 10.0; Win64; x64) AppleWebKit/537.36 "
+            "(KHTML, like Gecko) Chrome/157.0.0.0 Safari/537.36")
+
+
+def fetch_baidu_page(url, timeout=30, tries=2):
+    """抓百度搜索页/原文页：完整浏览器头 + Referer，带一次退避重试。"""
+    last = None
+    for attempt in range(tries):
+        req = urllib.request.Request(url, headers={
+            "User-Agent": BAIDU_UA,
+            "Accept": "text/html,application/xhtml+xml,application/xml;q=0.9,*/*;q=0.8",
+            "Accept-Language": "zh-CN,zh;q=0.9",
+            "Referer": "https://www.baidu.com/",
+        })
+        try:
+            with urllib.request.urlopen(req, timeout=timeout) as r:
+                raw = r.read()
+            for enc in ("utf-8", "gb18030"):
+                try:
+                    return raw.decode(enc)
+                except UnicodeDecodeError:
+                    continue
+            return raw.decode("utf-8", "ignore")
+        except Exception as e:
+            last = e
+            if attempt < tries - 1:
+                time.sleep(2 * (attempt + 1))
+    raise last
+
+
+def strip_baidu_nav(text):
+    """去掉百度转码页开头的导航噪声。
+
+    实测每篇开头都会带「百度一下百度首页登录搜索复制」这一串，
+    不清掉会直接污染存档里的正文。
+    """
+    t = (text or "").strip()
+    # 有些站点（如环球网）正文开头是「4Tulpx6flv6 china.huanqiu.comarticle…」这类
+    # 无意义 ID/域名，直接切到第一个中文字符（只在开头一小段全是非中文时才切）
+    m = re.search(r"[\u4e00-\u9fff]", t)
+    if m and 0 < m.start() <= 60:
+        t = t[m.start():]
+    changed = True
+    while changed:
+        changed = False
+        for n in BAIDU_NAV_NOISE:
+            if t.startswith(n):
+                t = t[len(n):].lstrip("：:·|,， -")
+                changed = True
+    return t.strip()
+
+
+def parse_baidu_news(page):
+    """解析百度新闻结果页：返回 [{title, url, timetext}]（rtt=4 已按时间排序）。"""
+    out, seen_title = [], set()
+    for m in re.finditer(r"<h3[^>]*>(.*?)</h3>", page, re.S):
+        a = re.search(r'<a[^>]+href="([^"]+)"[^>]*>(.*?)</a>', m.group(1), re.S)
+        if not a:
+            continue
+        href = a.group(1)
+        title = clean_text(re.sub(r"<[^>]+>", "", a.group(2)))
+        if not title or title in seen_title:
+            continue
+        seen_title.add(title)
+        tail = page[m.end():m.end() + 600]
+        tm = re.search(r"(今天|昨天|\d+\s*(?:分钟|小时|天)前|\d{2}:\d{2}"
+                       r"|\d{1,2}月\d{1,2}日|\d{4}年\d{1,2}月\d{1,2}日)", tail)
+        out.append({"title": title, "url": href,
+                    "timetext": tm.group(1) if tm else ""})
+    return out
+
+
+def baidu_text_to_date(t):
+    """把百度结果里的相对时间（今天/昨天/3天前/10月30日…）转成 date。"""
+    today = datetime.now().date()
+    if not t:
+        return None
+    if "今天" in t:
+        return today
+    if "昨天" in t:
+        return today - timedelta(days=1)
+    m = re.match(r"(\d+)\s*天前", t)
+    if m:
+        return today - timedelta(days=int(m.group(1)))
+    m = re.match(r"(\d{4})年(\d{1,2})月(\d{1,2})日", t)
+    if m:
+        try:
+            return datetime(int(m.group(1)), int(m.group(2)), int(m.group(3))).date()
+        except ValueError:
+            return None
+    m = re.match(r"(\d{1,2})月(\d{1,2})日", t)
+    if m:
+        try:
+            return datetime(today.year, int(m.group(1)), int(m.group(2))).date()
+        except ValueError:
+            return None
+    return None
+
+
+def baidu_page_date(page, url):
+    """从原文页面或 URL 里取发布日期，取不到返回 None。"""
+    pats = [
+        r'property="article:published_time"[^>]*content="([^"]+)"',
+        r'content="([^"]+)"[^>]*property="article:published_time"',
+        r'name="publishdate"[^>]*content="([^"]+)"',
+        r'name="pubdate"[^>]*content="([^"]+)"',
+        r'"datePublished"\s*:\s*"([^"]+)"',
+    ]
+    for p in pats:
+        m = re.search(p, page or "", re.I)
+        if m:
+            d = re.search(r"(20\d{2})[-/年](\d{1,2})[-/月](\d{1,2})", m.group(1))
+            if d:
+                try:
+                    return datetime(int(d.group(1)), int(d.group(2)),
+                                    int(d.group(3))).date()
+                except ValueError:
+                    pass
+    d = re.search(r"/(20\d{2})[-/]?(\d{1,2})[-/]?(\d{1,2})/", url or "")
+    if d:
+        try:
+            return datetime(int(d.group(1)), int(d.group(2)), int(d.group(3))).date()
+        except ValueError:
+            pass
+    # 兜底：从页面开头的可见文字里找日期（百家号等页面没有 meta 日期，
+    # 但正文开头/信息栏里会写「2026-11-07 12:30」或「2026年11月7日」）
+    head = re.sub(r"<[^>]+>", " ", page or "")[:3000]
+    today = datetime.now().date()
+    for m in re.finditer(r"(20\d{2})[-/年](\d{1,2})[-/月](\d{1,2})", head):
+        try:
+            got = datetime(int(m.group(1)), int(m.group(2)), int(m.group(3))).date()
+        except ValueError:
+            continue
+        if today - timedelta(days=400) <= got <= today:
+            return got
+    return None
+
+
+def fetch_baidu_fulltext(item, cfg):
+    """抓百度条目原文正文；失败就保留摘要（不抛异常）。"""
+    url = item.get("url")
+    if not url:
+        return item
+    try:
+        page = fetch_baidu_page(url, timeout=25)
+    except Exception as e:
+        log("百度: 原文抓取失败 %s: %s" % (url[:60], e))
+        return item
+    d = baidu_page_date(page, url)
+    if d:
+        item["date"] = d.isoformat()
+        item["_date_obj"] = d
+    body = strip_baidu_nav(extract_article_body(page, min_chars=120))
+    limit = int(cfg.get("baidu_fulltext_chars", 3000) or 0)
+    if body and len(body) >= 120:
+        if limit and len(body) > limit:
+            body = body[:limit].rstrip() + "…"
+        item["fulltext"] = body
+    return item
+
+
+def collect_baidu(cfg, seen):
+    """百度新闻搜索（按时间排序）→ 内地海关查发条目，尽量带全文。"""
+    queries = cfg.get("baidu_queries") or ["海关 查获"]
+    max_age = int(cfg.get("baidu_max_age_days", 3) or 3)
+    max_items = int(cfg.get("baidu_max_items", 10) or 10)
+    keywords = cfg.get("keywords") or DEFAULT_CONFIG["keywords"]
+    today = datetime.now().date()
+    cutoff = today - timedelta(days=max_age)
+
+    cands, urls = [], set()
+    for q in queries:
+        url = BAIDU_NEWS_URL % urllib.parse.quote_plus(q)
+        try:
+            page = fetch_baidu_page(url, timeout=30)
+        except Exception as e:
+            log("百度: 查询「%s」失败: %s" % (q, e))
+            continue
+        got = parse_baidu_news(page)
+        log("百度: 「%s」解析到 %d 条" % (q, len(got)))
+        for g in got:
+            u = g["url"]
+            if u in seen or u in urls:
+                continue
+            if not hit_keywords({"title": g["title"]}, keywords):
+                continue
+            urls.add(u)
+            cands.append({"url": u, "title": g["title"],
+                          "timetext": g.get("timetext") or ""})
+    log("百度: 命中关键词、未推送过 %d 条" % len(cands))
+
+    # ---- 逐条抓页拿「真实发布日期」 ----
+    # ⚠️ 2026-11-07 修：早先版本拿不到日期就默认按「今天」，
+    # 结果 4 月的旧闻也被标成当天。现在**日期必须能确认**，确认不了就丢弃。
+    limit_fetch = int(cfg.get("baidu_max_fetch_pages", 20) or 20)
+    fulltext_chars = int(cfg.get("baidu_fulltext_chars", 3000) or 0)
+    want_ft = bool(cfg.get("baidu_fetch_fulltext", True))
+    verified, undated = [], 0
+    for c in cands[:limit_fetch]:
+        try:
+            page = fetch_baidu_page(c["url"], timeout=25)
+        except Exception as e:
+            log("百度: 原文抓取失败 %s: %s" % (c["url"][:60], e))
+            continue
+        d = baidu_page_date(page, c["url"]) or baidu_text_to_date(c.get("timetext"))
+        if d is None:
+            undated += 1
+            continue
+        if d < cutoff:
+            continue
+        c["date"] = d.isoformat()
+        c["_date_obj"] = d
+        c["tags"] = "内地海关"
+        c["snippet"] = ""
+        if want_ft:
+            body = strip_baidu_nav(extract_article_body(page, min_chars=120))
+            if body and len(body) >= 120:
+                if fulltext_chars and len(body) > fulltext_chars:
+                    body = body[:fulltext_chars].rstrip() + "…"
+                c["fulltext"] = body
+        verified.append(c)
+
+    if undated:
+        log("百度: %d 条无法确认发布日期，已丢弃（避免旧闻混进当日）" % undated)
+    log("百度: 在 %d 天内、日期可确认 %d 条" % (max_age, len(verified)))
+
+    # ---- 优先当日；当日没有才退回最近 N 天 ----
+    today_items = [x for x in verified if x["_date_obj"] == today]
+    verified.sort(key=lambda x: x["_date_obj"], reverse=True)
+    if today_items:
+        picked = today_items[:max_items]
+        log("百度: 当日 %d 条 → 入选 %d 条" % (len(today_items), len(picked)))
+    else:
+        picked = verified[:max_items]
+        log("百度: 当日 0 条，退回近 %d 天 → 入选 %d 条" % (max_age, len(picked)))
+    n_ft = sum(1 for it in picked if it.get("fulltext"))
+    log("百度: 入选带全文 %d 条" % n_ft)
+    return picked
+
+
+# ---------------------------------------------------------------------------
+# 正文全文提取
+# ---------------------------------------------------------------------------
+
+def extract_hk_body(page):
+    """香港政府新闻公报正文：<span id="pressrelease">…</span>。
+
+    用标签配对取，避免正文里嵌套 <span> 时被非贪婪匹配截断。
+    """
+    m = re.search(r'<(?P<tag>span)\b[^>]*id="pressrelease"[^>]*>', page, re.I)
+    if not m:
+        return ""
+    return clean_text(re.sub(r"<br\s*/?>", " ", extract_balanced(page, m), flags=re.I))
+
+
+def extract_jsonld_body(page):
+    """从 JSON-LD 结构化数据里取 articleBody。
+
+    ⚠️ 不少站（含星岛）这里放的是**导语/摘要**而非全文，所以只当兜底用。
+    """
+    for m in re.finditer(r'<script[^>]+application/ld\+json[^>]*>(.*?)</script>',
+                         page, re.S | re.I):
+        try:
+            data = json.loads(m.group(1).strip())
+        except ValueError:
+            continue
+        stack = [data]
+        while stack:
+            d = stack.pop()
+            if isinstance(d, dict):
+                body = d.get("articleBody")
+                if isinstance(body, str) and body.strip():
+                    return clean_text(body)
+                stack.extend(list(d.values()))
+            elif isinstance(d, list):
+                stack.extend(d)
+    return ""
+
+
+def extract_balanced(page, m):
+    """从某个起始标签开始，按同名标签配对取到对应的结束标签。
+
+    必须做标签配对，不能用非贪婪 `(.*?)</div>`：正文容器里常有嵌套 div，
+    非贪婪会在第一个 `</div>` 就截断 —— 星岛正文曾因此被从 1067 字砍到 272 字。
+    """
+    tag = m.group("tag")
+    start = pos = m.end()
+    depth = 1
+    pat = re.compile(r"<(/?)%s\b[^>]*>" % tag, re.I)
+    while True:
+        mm = pat.search(page, pos)
+        if not mm:
+            return page[start:]
+        if mm.group(1) == "/":
+            depth -= 1
+            if depth == 0:
+                return page[start:mm.start()]
+        else:
+            depth += 1
+        pos = mm.end()
+
+
+def extract_div_body(page, class_name):
+    """取 <div class="…class_name…"> 的正文（标签配对，可处理嵌套 div）。"""
+    m = re.search(r'<(?P<tag>div)\b[^>]*class="[^"]*\b%s\b[^"]*"[^>]*>'
+                  % re.escape(class_name), page, re.I)
+    if not m:
+        return ""
+    return clean_text(re.sub(r"<br\s*/?>", " ", extract_balanced(page, m), flags=re.I))
+
+
+def extract_tag_body(page, tag):
+    """取最外层 <tag>…</tag> 的正文（标签配对）。"""
+    m = re.search(r"<(?P<tag>%s)\b[^>]*>" % tag, page, re.I)
+    if not m:
+        return ""
+    return clean_text(re.sub(r"<br\s*/?>", " ", extract_balanced(page, m), flags=re.I))
+
+
+def extract_p_body(page, min_para=15):
+    """汇总所有像正文的 <p> 段落。"""
+    paras = []
+    for x in re.findall(r"<p\b[^>]*>(.*?)</p>", page, re.S | re.I):
+        t = clean_text(x)
+        if len(t) >= min_para:
+            paras.append(t)
+    return " ".join(paras)
+
+
+# 常见新闻正文容器 class（按优先级尝试）
+BODY_CONTAINER_CLASSES = (
+    "itemFullText", "article-content", "articleContent", "articleBody",
+    "content-body", "post-content", "detailBody", "news-content",
+)
+
+
+def extract_article_body(page, min_chars=200):
+    """通用新闻正文抽取：正文容器（标签配对）→ <article> → <p> 汇总 → JSON-LD 兜底。
+
+    顺序有意如此：JSON-LD 的 articleBody 在不少站只是导语，放最后。
+    每级都要求「够长才采用」，避免把导航栏/页脚当成正文。
+    """
+    for cls in BODY_CONTAINER_CLASSES:
+        t = extract_div_body(page, cls)
+        if len(t) >= min_chars:
+            return t
+    t = extract_tag_body(page, "article")
+    if len(t) >= min_chars:
+        return t
+    t = extract_p_body(page)
+    if len(t) >= min_chars:
+        return t
+    return extract_jsonld_body(page)
+
+
+def extract_stheadline_body(page):
+    """星岛日报正文。
+
+    ⚠️ 实测（2026-10-16）：星岛 JSON-LD 的 articleBody **只是导语**（约 270 字），
+    真正全文在可见容器 `.content-body` / `<article>` 里（约 1000+ 字）。
+    因此这里**优先 DOM**，JSON-LD 仅作最后兜底。
+    （早期版本反过来优先 JSON-LD，导致推送/存档里只有 270 字的导语。）
+    """
+    for cls in ("content-body", "article-body"):
+        t = extract_div_body(page, cls)
+        if len(t) >= 200:
+            return t
+    t = extract_tag_body(page, "article")
+    if len(t) >= 200:
+        return t
+    t = extract_p_body(page)
+    if len(t) >= 200:
+        return t
+    return extract_jsonld_body(page)
+
+
+def fetch_hk_fulltext(url):
+    """抓香港政府新闻公报详情页并取正文；失败返回空串（不影响主流程）。"""
+    if not url:
+        return ""
+    return extract_hk_body(fetch_page(url, max_tries=2, timeout=30))
+
+
+def fetch_rthk_fulltext(url):
+    """抓 RTHK 新闻文章页取正文；失败返回空串。
+
+    RTHK 搜索 API / RSS 给的 body 本身是**截断摘要**（常以 … 结尾），
+    所以必须再抓一次文章页才能拿到真正的全文。
+    """
+    if not url:
+        return ""
+    try:
+        page = fetch_baidu_page(url, timeout=30)
+    except Exception as e:
+        log("  RTHK 文章页抓取失败（%s）: %s" % (url[-40:], e))
+        return ""
+    return extract_article_body(page)
+
+
+def attach_fulltext(cfg, items, source):
+    """给条目补上 item["fulltext"]（正文全文）。
+
+    各来源的全文出处不同：
+      · hk         —— 列表页只给搜索摘要，必须再抓一次详情页（info.gov.hk 政府新闻公报）
+      · macau      —— 列表页内嵌 JS 的 body 字段本身就是全文，直接沿用（不额外请求）
+      · rthk       —— RSS <description> / 搜索 API body 本身就是全文（采集函数已存入 _fulltext）
+      · stheadline —— 抓文章页时已顺带取出 JSON-LD articleBody（采集函数已存入 _fulltext）
+
+    设计原则：单条失败只丢该条的全文，绝不影响抓取、去重与推送。
+    """
+    if not items or not cfg.get("fulltext_enabled", True):
+        return
+    try:
+        cap = int(cfg.get("fulltext_chars", 2000) or 0)
+    except (TypeError, ValueError):
+        cap = 2000
+    try:
+        limit = int(cfg.get("fulltext_fetch_limit", 20) or 0)
+    except (TypeError, ValueError):
+        limit = 20
+
+    got = 0
+    fetched = 0
+    for it in items:
+        try:
+            body = ""
+            if source == "hk":
+                if limit and fetched >= limit:
+                    continue
+                fetched += 1
+                body = fetch_hk_fulltext(it.get("url") or "")
+                time.sleep(0.8)          # 政府站礼貌限速
+            elif source == "macau":
+                body = it.get("snippet") or ""
+            elif source == "rthk":
+                # 搜索 API / RSS 的 body 只是截断摘要 → 再抓文章页拿真全文；
+                # 抓不到或没更长，就退回原来的摘要文本。
+                body = it.get("_fulltext") or ""
+                if it.get("url") and (not limit or fetched < limit):
+                    fetched += 1
+                    detail = fetch_rthk_fulltext(it["url"])
+                    time.sleep(0.5)
+                    if len(detail) > len(body) + 30:
+                        body = detail
+            else:                        # stheadline
+                body = it.get("_fulltext") or ""
+            if not body:
+                continue
+            if cap and len(body) > cap:
+                body = body[:cap] + "…"
+            it["fulltext"] = body
+            got += 1
+        except Exception as e:
+            log("  全文抓取失败（%s %s）: %s" % (source, (it.get("url") or "")[-40:], e))
+    log("全文：%s 取得 %d/%d 条" % (source, got, len(items)))
 
 
 # ---------------------------------------------------------------------------
@@ -805,6 +1454,26 @@ def send_wecom(webhook, title, content):
     return ok_all, "; ".join(infos)
 
 
+def send_all(cfg, title, content):
+    """按配置的渠道逐个推送，任一成功即返回 True。"""
+    ok_any = False
+    if cfg.get("serverchan_sendkey"):
+        ok, info = send_serverchan(cfg["serverchan_sendkey"], title, content)
+        log("Server酱 推送: %s（%s）" % ("成功" if ok else "失败", info))
+        ok_any = ok_any or ok
+    if cfg.get("pushplus_token"):
+        topic = cfg.get("pushplus_topic") or ""
+        ok, info = send_pushplus(cfg["pushplus_token"], title, content, topic)
+        label = "PushPlus 群组推送(topic=%s)" % topic if topic else "PushPlus 推送"
+        log("%s: %s（%s）" % (label, "成功" if ok else "失败", info))
+        ok_any = ok_any or ok
+    if cfg.get("wecom_webhook"):
+        ok, info = send_wecom(cfg["wecom_webhook"], title, content)
+        log("企业微信群机器人 推送: %s（%s）" % ("成功" if ok else "失败", info))
+        ok_any = ok_any or ok
+    return ok_any
+
+
 # ---------------------------------------------------------------------------
 # 每日 markdown 存档
 # ---------------------------------------------------------------------------
@@ -859,8 +1528,12 @@ def format_archive_item(idx, it, snip_chars):
         lines.append("- " + " ｜ ".join(meta))
     # 存档里用百分号编码的链接（星岛的文章 URL 带中文，编码后在 markdown 里才能点开）
     lines.append("- 链接：<%s>" % encode_url(it["url"]))
+    # 有全文就只给全文，不再重复摘要（摘要本来就是全文的截断版）
+    ft = (it.get("fulltext") or "").strip()
     s = (it.get("snippet") or "").strip()
-    if s:
+    if ft:
+        lines.append("- 全文：%s" % ft)
+    elif s:
         if snip_chars and len(s) > snip_chars:
             s = s[:snip_chars] + "…"
         lines.append("- 摘要：%s" % s)
@@ -981,6 +1654,82 @@ def write_archive(cfg, sections, now):
     return written
 
 
+def collect_all(cfg):
+    """按启用开关采集全部来源（用空 seen → 当前窗口内**全部**条目，不做推送去重）。"""
+    sections = []
+    for name, en_key, fn in (
+        ("香港海关", "hk_enabled", collect_hk),
+        ("澳门海关", "macau_enabled", collect_macau),
+        ("星岛日报", "stheadline_enabled", collect_stheadline),
+        ("香港电台", "rthk_enabled", collect_rthk_all),
+        ("内地海关", "baidu_enabled", collect_baidu),
+    ):
+        if not cfg.get(en_key, True):
+            log("%s 已停用，跳过" % name)
+            continue
+        try:
+            items = fn(cfg, set())
+        except Exception as e:
+            log("%s 采集失败: %s" % (name, e))
+            continue
+        n_ft = sum(1 for it in items if it.get("fulltext"))
+        log("%s 采集 %d 条（带全文 %d 条）" % (name, len(items), n_ft))
+        if items:
+            sections.append((name, items))
+    return sections
+
+
+def backfill_fulltext(cfg):
+    """重新采集「当前抓取窗口内」的全部条目（含正文全文），写入今天的存档。
+
+    用途：给此前已推送过 / 已归档、但存档里还没有「全文」的条目补全文。
+    特点：**不推送微信、不修改 seen_urls.json（去重台账）**，只写 archive/。
+    """
+    log("==== 全文回填开始（不推送、不记 seen）====")
+    sections = collect_all(cfg)
+    if not sections:
+        log("全文回填：没有采集到任何条目，未改动存档")
+        return 0
+
+    # 回填是「重新生成今天这一份」：先清掉今天的旧存档，否则旧条目会被按链接跳过，
+    # 新格式（有全文就不再重复摘要）就落不了地。
+    dir_path = archive_dir_path(cfg)
+    path = os.path.join(dir_path, datetime.now().strftime("%Y-%m-%d") + ".md")
+    if os.path.exists(path):
+        try:
+            os.remove(path)
+            log("全文回填：已清空今天的旧存档，准备重新生成")
+        except OSError as e:
+            log("全文回填：清空旧存档失败（继续）: %s" % e)
+
+    total = sum(len(v) for _, v in sections)
+    written = write_archive(cfg, sections, datetime.now())
+    log("全文回填：采集 %d 条，重新写入存档 %d 条" % (total, written))
+    return written
+
+
+def push_test(cfg):
+    """把当前窗口内的条目按推送格式**真发一次**（验证全文排版用）。
+
+    不写 seen_urls.json、不写存档 —— 因此不影响正常去重与归档。
+    """
+    log("==== 推送测试开始（不记 seen、不写存档）====")
+    sections = collect_all(cfg)
+    if not sections:
+        log("推送测试：没有采集到条目，未推送")
+        return False
+    now = datetime.now()
+    title, content = build_message(
+        cfg, sections, now.strftime("%Y-%m-%d %H:%M"), cfg.get("snippet_chars", 100)
+    )
+    total = sum(len(v) for _, v in sections)
+    log("推送测试：采集 %d 条，消息 %d 字符 / %d 字节"
+        % (total, len(content), len(content.encode("utf-8"))))
+    ok = send_all(cfg, title, content)
+    log("推送测试：%s" % ("已发出" if ok else "发送失败（见上方各渠道报错）"))
+    return ok
+
+
 # ---------------------------------------------------------------------------
 # 主流程
 # ---------------------------------------------------------------------------
@@ -991,38 +1740,87 @@ SECTION_LIMIT_KEYS = {
     "澳门海关": "macau_max_items",
     "星岛日报": "stheadline_max_items",
     "香港电台": "rthk_max_items",
+    "内地海关": "baidu_max_items",
 }
 
 
 def build_message(cfg, sections, now_str, snip_chars):
-    """构造推送消息。sections = [(来源名, [item...]), ...]"""
+    """构造推送消息。sections = [(来源名, [item...]), ...]
+
+    带全文时（push_fulltext）每条给正文，不再重复短摘要。
+    整条消息受 push_max_bytes 约束（Server酱 desp 上限 32KB）：超预算就少带几条，
+    并在末尾注明，**避免整条推送被服务端直接拒收**。
+    """
+    push_fulltext = bool(cfg.get("push_fulltext", False))
+
+    def _int(key, default):
+        try:
+            return int(cfg.get(key, default) or 0)
+        except (TypeError, ValueError):
+            return default
+
+    ft_chars = _int("push_fulltext_chars", 0) or _int("fulltext_chars", 2000)
+    budget = _int("push_max_bytes", 28000)
+
     lines = ["【海关查获信息】%s" % now_str, ""]
+    used = len(("\n".join(lines) + "\n").encode("utf-8"))
     total_shown = 0
+    dropped = 0
+
+    # 结尾可能还要追加「另有 N 条未展示」的说明，先留出余量，
+    # 保证最终消息不超过 push_max_bytes（Server酱 desp 上限 32KB）。
+    limit_bytes = max(0, budget - 400) if budget else 0
+
+    def add_block(block):
+        """把一段行加入消息；超出字节预算则不加、返回 False。"""
+        nonlocal used
+        extra = len(("\n".join(block) + "\n").encode("utf-8"))
+        if limit_bytes and used + extra > limit_bytes:
+            return False
+        lines.extend(block)
+        used += extra
+        return True
+
     for name, items in sections:
         limit_key = SECTION_LIMIT_KEYS.get(name, "max_items")
         shown = items[: cfg.get(limit_key, 10)]
         if not shown:
             continue
-        total_shown += len(shown)
-        lines.append("── %s ──" % name)
+        if not add_block(["── %s ──" % name]):
+            dropped += len(shown)
+            continue
         for i, it in enumerate(shown, 1):
-            lines.append("%d. %s" % (i, it["title"]))
-            lines.append("   %s" % it["url"])
+            ft = ""
+            if push_fulltext:
+                ft = (it.get("fulltext") or "").strip()
+                if ft and ft_chars and len(ft) > ft_chars:
+                    ft = ft[:ft_chars] + "…"
             line = "   (%s)" % it["date"]
-            if it.get("snippet"):
+            # 有全文就不再重复短摘要
+            if not ft and it.get("snippet"):
                 s = it["snippet"]
                 if len(s) > snip_chars:
                     s = s[:snip_chars] + "…"
                 line += " " + s
-            lines.append(line)
-            lines.append("")
+            block = ["%d. %s" % (i, it["title"]), "   %s" % it["url"], line]
+            if ft:
+                block.append("   全文：%s" % ft)
+            block.append("")
+            if not add_block(block):
+                dropped += 1
+                continue
+            total_shown += 1
         if len(items) > len(shown):
-            lines.append("（本板块另有 %d 条未展示，见 monitor.log）" % (len(items) - len(shown)))
-            lines.append("")
+            add_block(["（本板块另有 %d 条未展示，见 monitor.log）" % (len(items) - len(shown)), ""])
+
     if not sections:
         # 开启 notify_when_empty 时，无新内容也推送一条确认消息
         lines.append("今日无新增查获/检获类新闻，任务运行正常。")
         lines.append("")
+    elif dropped:
+        lines.append("（因推送长度上限，另有 %d 条正文未展示；完整全文见仓库 archive/）" % dropped)
+        lines.append("")
+
     content = "\n".join(lines).rstrip()
     title = "海关查获信息 %s（%d 条）" % (now_str[:10], total_shown)
     return title, content
@@ -1032,12 +1830,24 @@ def main():
     parser = argparse.ArgumentParser(description="港澳海关查获信息监控")
     parser.add_argument("--dry-run", action="store_true", help="只预览，不发送不记录")
     parser.add_argument("--reset", action="store_true", help="清空已发送记录")
+    parser.add_argument("--backfill-fulltext", action="store_true",
+                        help="把当前窗口内的条目重新采集全文并写入今天的存档（不推送、不记 seen）")
+    parser.add_argument("--push-test", action="store_true",
+                        help="把当前窗口内的条目按推送格式真发一次（验证排版；不记 seen、不写存档）")
     args = parser.parse_args()
 
     if args.reset:
         if os.path.exists(STATE_PATH):
             os.remove(STATE_PATH)
             log("已清空 %s" % STATE_PATH)
+        return
+
+    if args.backfill_fulltext:
+        backfill_fulltext(load_config())
+        return
+
+    if args.push_test:
+        push_test(load_config())
         return
 
     cfg = load_config()
@@ -1112,7 +1922,7 @@ def main():
         if cfg.get("rthk_enabled", True):
             source_total += 1
             try:
-                rthk_new = collect_rthk(cfg, seen)
+                rthk_new = collect_rthk_all(cfg, seen)
                 all_new.extend(rthk_new)
                 if rthk_new:
                     sections.append(("香港电台", rthk_new))
@@ -1121,6 +1931,20 @@ def main():
                 log("香港电台抓取失败: %s" % e)
         else:
             log("香港电台已停用（rthk_enabled=false）")
+
+        # ---- 百度新闻（内地海关查发，2026-11-07 新增，跟星岛日报同级）----
+        if cfg.get("baidu_enabled", True):
+            source_total += 1
+            try:
+                bd_new = collect_baidu(cfg, seen)
+                all_new.extend(bd_new)
+                if bd_new:
+                    sections.append(("内地海关", bd_new))
+            except Exception as e:
+                source_failed += 1
+                log("百度新闻抓取失败: %s" % e)
+        else:
+            log("百度新闻已停用（baidu_enabled=false）")
 
         log("合计未推送过的新内容: %d 条" % len(all_new))
 
@@ -1155,21 +1979,7 @@ def main():
             return
 
         # 推送
-        ok_any = False
-        if cfg.get("serverchan_sendkey"):
-            ok, info = send_serverchan(cfg["serverchan_sendkey"], title, content)
-            log("Server酱 推送: %s（%s）" % ("成功" if ok else "失败", info))
-            ok_any = ok_any or ok
-        if cfg.get("pushplus_token"):
-            topic = cfg.get("pushplus_topic") or ""
-            ok, info = send_pushplus(cfg["pushplus_token"], title, content, topic)
-            label = "PushPlus 群组推送(topic=%s)" % topic if topic else "PushPlus 推送"
-            log("%s: %s（%s）" % (label, "成功" if ok else "失败", info))
-            ok_any = ok_any or ok
-        if cfg.get("wecom_webhook"):
-            ok, info = send_wecom(cfg["wecom_webhook"], title, content)
-            log("企业微信群机器人 推送: %s（%s）" % ("成功" if ok else "失败", info))
-            ok_any = ok_any or ok
+        ok_any = send_all(cfg, title, content)
 
         # 发送成功后记录已推送 URL
         if ok_any:

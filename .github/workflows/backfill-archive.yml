@@ -1,0 +1,72 @@
+name: Backfill Archive Fulltext
+# 按日期给已有 archive/<日期>.md 回填正文全文（把「摘要：」换成「全文：」）
+#
+# 为什么放在 Actions 跑：本机直连星岛/RTHK 被墙（实测 stheadline 42s 超时、
+# news.rthk.hk 连接重置），只有 runner 的境外网络能取到这两家的正文。
+#
+# 触发：
+#   gh workflow run backfill-archive.yml -R alexking9900/customs-monitor -f date=2026-12-12
+#   或网页 Actions → Backfill Archive Fulltext → Run workflow
+on:
+  workflow_dispatch:
+    inputs:
+      date:
+        description: "要回填的归档日期 YYYY-MM-DD（留空=今天，香港时区）"
+        type: string
+        default: ""
+      dry_run:
+        description: "只统计不写文件"
+        type: boolean
+        default: false
+
+permissions:
+  contents: write
+
+concurrency:
+  group: backfill-archive
+  cancel-in-progress: false
+
+jobs:
+  backfill:
+    runs-on: ubuntu-latest
+    timeout-minutes: 40
+    steps:
+      - name: 检出仓库
+        uses: actions/checkout@v4
+
+      - name: 安装 Python
+        uses: actions/setup-python@v5
+        with:
+          python-version: "3.11"
+
+      - name: 回填全文
+        run: |
+          set -euo pipefail
+          DATE="${{ github.event.inputs.date }}"
+          if [ -z "$DATE" ]; then DATE=$(TZ=Asia/Hong_Kong date +%F); fi
+          echo "回填日期：$DATE"
+          if [ "${{ github.event.inputs.dry_run }}" = "true" ]; then
+            python backfill_archive_fulltext.py --date "$DATE" --dry-run
+          else
+            python backfill_archive_fulltext.py --date "$DATE"
+          fi
+          echo "----- 回填后的归档统计 -----"
+          grep -c '^- 全文：' "archive/$DATE.md" || true
+          grep -c '^- 摘要：' "archive/$DATE.md" || true
+
+      - name: 提交归档
+        if: ${{ github.event.inputs.dry_run != 'true' }}
+        run: |
+          set -euo pipefail
+          DATE="${{ github.event.inputs.date }}"
+          if [ -z "$DATE" ]; then DATE=$(TZ=Asia/Hong_Kong date +%F); fi
+          git config user.name "backfill-bot"
+          git config user.email "backfill-bot@users.noreply.github.com"
+          git add archive/
+          if git diff --cached --quiet; then
+            echo "归档无变化，跳过提交"
+            exit 0
+          fi
+          git commit -m "chore(archive): backfill fulltext ($DATE)"
+          git pull --rebase --autostash origin main
+          git push

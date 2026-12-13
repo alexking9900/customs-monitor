@@ -21,7 +21,21 @@ on:
   schedule:
     - cron: "17 0-15 * * *"   # 心跳①：UTC 0~15 点第 17 分 = HK 08:17~23:17
     - cron: "47 0-15 * * *"   # 心跳②：与 :17 错开 30 分钟，兜住被丢的那条（HK 08:47~23:47）
-  workflow_dispatch: {}       # 支持在网页上手动点击运行（用于测试）
+  workflow_dispatch:          # 支持在网页上手动点击运行（用于测试/补抓）
+    inputs:
+      force:
+        description: "强制运行（忽略时段闸门，立即抓取一次）"
+        type: boolean
+        default: true
+      mode:
+        description: "运行模式：normal=正常抓取并推送；dry-run=只预览不推送不写存档；backfill-fulltext=只回填今天存档全文（不推送）；push-test=按推送格式真发一次（验证排版，不记 seen）"
+        type: choice
+        options:
+          - normal
+          - dry-run
+          - backfill-fulltext
+          - push-test
+        default: normal
 
 permissions:
   contents: write           # 需要把 seen_urls.json / monitor.log / slot_state.json / archive 写回仓库
@@ -45,8 +59,18 @@ jobs:
           PUSH_TZ: ${{ vars.PUSH_TZ }}
           PUSH_TIMES: ${{ vars.PUSH_TIMES }}
           PUSH_DAYS: ${{ vars.PUSH_DAYS }}
+          FORCE: ${{ inputs.force }}
         run: |
           set -euo pipefail
+
+          # 手动触发且 force=true 时跳过时段闸门，立即抓取一次（测试/临时补抓用）。
+          # 不会写 slot_state.json，因此不影响正常的定时时段记录。
+          if [ "${FORCE:-}" = "true" ]; then
+            echo "手动强制运行：跳过时段闸门"
+            echo "run=true" >> "$GITHUB_OUTPUT"
+            echo "slot_key=" >> "$GITHUB_OUTPUT"
+            exit 0
+          fi
 
           # 推送时间三变量（Settings → Variables 改，无需改代码/commit）：
           #   PUSH_TZ     时区，默认 Asia/Hong_Kong
@@ -146,10 +170,27 @@ jobs:
         env:
           SERVERCHAN_SENDKEY: ${{ secrets.SERVERCHAN_SENDKEY }}
           PUSHPLUS_TOKEN: ${{ secrets.PUSHPLUS_TOKEN }}
-        run: python hk_customs_monitor.py
+        run: |
+          case "${{ inputs.mode }}" in
+            dry-run)
+              echo "运行模式：预览（不推送、不写存档、不记 seen）"
+              python hk_customs_monitor.py --dry-run
+              ;;
+            backfill-fulltext)
+              echo "运行模式：全文回填（只写存档，不推送微信）"
+              python hk_customs_monitor.py --backfill-fulltext
+              ;;
+            push-test)
+              echo "运行模式：推送测试（真发一次，验证全文排版；不记 seen、不写存档）"
+              python hk_customs_monitor.py --push-test
+              ;;
+            *)
+              python hk_customs_monitor.py
+              ;;
+          esac
 
       - name: 标记本时段已完成（脚本成功后才写）
-        if: success() && steps.gate.outputs.run == 'true'
+        if: success() && steps.gate.outputs.run == 'true' && steps.gate.outputs.slot_key != ''
         run: |
           if [ -f slot_state.json ]; then
             EXISTING=$(cat slot_state.json)

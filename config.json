@@ -7,15 +7,35 @@
   "num_results": 30,
   "max_age_days": 2,
   "keywords": [
-    "檢獲", "查獲", "破獲", "偵破", "販毒", "走私", "私煙", "毒品",
-    "拘捕", "檢控", "被捕", "截獲", "緝獲", "大麻", "可卡因",
-    "冰毒", "海洛英", "搖頭丸", "未完稅", "洗黑錢"
+    "檢獲",
+    "查獲",
+    "破獲",
+    "偵破",
+    "販毒",
+    "走私",
+    "私煙",
+    "毒品",
+    "拘捕",
+    "檢控",
+    "被捕",
+    "截獲",
+    "緝獲",
+    "大麻",
+    "可卡因",
+    "冰毒",
+    "海洛英",
+    "搖頭丸",
+    "香煙",
+    "未完稅",
+    "洗黑錢"
   ],
   "max_items": 10,
   "macau_enabled": true,
   "macau_url": "https://www.customs.gov.mo/cn/news_2.html",
   "macau_range_bytes": 600000,
-  "macau_tags": ["執法行動"],
+  "macau_tags": [
+    "執法行動"
+  ],
   "macau_keywords": [],
   "macau_max_age_days": 7,
   "macau_max_items": 10,
@@ -25,9 +45,38 @@
   "stheadline_max_age_days": 3,
   "stheadline_fetch_summary": true,
   "stheadline_summary_limit": 30,
-  "stheadline_customs_terms": ["海關", "海关"],
+  "stheadline_customs_terms": [
+    "海關",
+    "海关"
+  ],
+  "baidu_enabled": true,
+  "baidu_queries": [
+    "海关 查获",
+    "海关 截获",
+    "海关 缉私 查获",
+    "海关 立案 走私"
+  ],
+  "baidu_max_items": 10,
+  "baidu_max_age_days": 3,
+  "baidu_fetch_fulltext": true,
+  "baidu_fulltext_chars": 3000,
+  "baidu_max_fetch_pages": 20,
+  "baidu_fulltext_limit": 8,
   "rthk_enabled": true,
-  "rthk_urls": ["https://rthk.hk/rthk/news/rss/c_expressnews_clocal.xml"],
+  "rthk_search_enabled": true,
+  "rthk_search_url": "https://websearch.rthk.hk/api/search/page",
+  "rthk_search_limit": 100,
+  "rthk_search_terms": [
+    "海關"
+  ],
+  "rthk_require_terms": [
+    "檢獲",
+    "截獲",
+    "走私"
+  ],
+  "rthk_urls": [
+    "https://rthk.hk/rthk/news/rss/c_expressnews_clocal.xml"
+  ],
   "rthk_max_age_days": 2,
   "rthk_max_items": 10,
   "rthk_snippet_chars": 500,
@@ -36,5 +85,11 @@
   "archive_enabled": true,
   "archive_dir": "archive",
   "archive_max_items": 0,
-  "archive_snippet_chars": 300
+  "archive_snippet_chars": 300,
+  "fulltext_enabled": true,
+  "fulltext_chars": 2000,
+  "fulltext_fetch_limit": 20,
+  "push_fulltext": true,
+  "push_fulltext_chars": 0,
+  "push_max_bytes": 30000
 }
