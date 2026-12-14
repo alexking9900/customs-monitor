@@ -1,32 +1,42 @@
 name: Customs Monitor
 
-# 港澳海关查获信息监控：默认每天香港时间 07:37 / 15:47 / 21:30 各检查一次并推送微信
-# 说明：GitHub Actions 的 cron 使用 UTC 时间，香港时间 = UTC+8
+# 港澳海关查获信息监控：抓取 → 关键词过滤 → 微信推送 → 每日存档
 #
-# 【推送时间三变量（Settings → Variables 里改即可，无需改代码/commit）】
-#   PUSH_TZ     时区，默认 Asia/Hong_Kong
-#   PUSH_TIMES  逗号分隔 HH:MM（按时区先后顺序），默认 "07:37,15:47,21:30"
-#   PUSH_DAYS   星期过滤，cron 风格 0-6（0=周日），默认 * 表示每天
+# ── 触发方式：只有 workflow_dispatch（由外部 cron 调度）──────────────────────
+# 2026-12-14 起，GitHub 内置定时器（原每小时 :17 / :47 的「心跳双探测」）整体移除：
+# 定时统一交给外部 cron（cron-job.org 等）POST 本仓库的 dispatch 接口触发。
+# 这样既不受 GitHub `schedule`「延迟 / 随机丢任务」影响，也不会和外部调度重复跑。
 #
-# 【触发策略：心跳双探测，每小时 :17 和 :47 各一次（默认 HK 08:17~23:47，共 32 次/天）】
-#   · 双 cron 是心跳冗余：GitHub Actions 的 cron 会随机丢任务，两条错开 30 分钟，丢一条另一条补上；
-#   · 闸门先找「今天」最早一个「已过时点但尚未完成」的时段 → 执行抓取并标记完成（一个时段只跑一次）；
-#   · 今天没有待跑的 → 补「昨天」遗漏的时段（跨天兜底，防 GitHub 吞 cron）；
-#   · 都没有 → 秒退跳过（不消耗实际运行时间）。
+# 外部 cron 配置（每个推送时刻建一个任务，时区选 Asia/Hong_Kong）：
+#   URL      https://api.github.com/repos/alexking9900/customs-monitor/actions/workflows/customs-monitor.yml/dispatches
+#   方法     POST
+#   Headers  Authorization: Bearer <细粒度 PAT>
+#            （权限：Actions: Read and write + Contents: Read and write）
+#            Accept: application/vnd.github+json
+#            X-GitHub-Api-Version: 2022-11-28
+#            Content-Type: application/json
+#   Body     {"ref":"main","inputs":{}}
+#   成功返回 204 No Content（没有 body）。
 #
-# slot_state.json 记录已完成时段（多 key：{日期}_{HH:MM}），grep 判断。
-# seen_urls.json 的内容级去重仍在，是第二道保险。
+#   默认推送时刻：香港时间 07:37 / 15:47 / 21:30 —— 即外部 cron 各任务的触发时间。
+#   想改推送时间：直接改外部 cron 里任务的时间，不用改本文件、不用 commit。
+#
+# 推送密钥（Settings → Secrets and variables → Actions → Secrets）：
+#   SERVERCHAN_SENDKEY / PUSHPLUS_TOKEN / PUSHPLUS_TOPIC / WECOM_WEBHOOK
+#
+# 手动触发（Actions → Customs Monitor → Run workflow）：
+#   mode = normal（默认：抓取 + 推送 + 写存档）
+#        | dry-run（只预览，不推送、不写存档、不记 seen）
+#        | backfill-fulltext（只回填今天存档的正文全文，不推送）
+#        | push-test（按推送格式真发一次，验证排版；不记 seen、不写存档）
 
 on:
-  schedule:
-    - cron: "17 0-15 * * *"   # 心跳①：UTC 0~15 点第 17 分 = HK 08:17~23:17
-    - cron: "47 0-15 * * *"   # 心跳②：与 :17 错开 30 分钟，兜住被丢的那条（HK 08:47~23:47）
-  workflow_dispatch:          # 支持在网页上手动点击运行（用于测试/补抓）
+  workflow_dispatch:
     inputs:
       force:
-        description: "强制运行（忽略时段闸门，立即抓取一次）"
+        description: "已废弃（无作用）：仅为兼容旧的外部 cron / 旧链接而保留；传了也不会改变行为"
         type: boolean
-        default: true
+        default: false
       mode:
         description: "运行模式：normal=正常抓取并推送；dry-run=只预览不推送不写存档；backfill-fulltext=只回填今天存档全文（不推送）；push-test=按推送格式真发一次（验证排版，不记 seen）"
         type: choice
@@ -38,7 +48,7 @@ on:
         default: normal
 
 permissions:
-  contents: write           # 需要把 seen_urls.json / monitor.log / slot_state.json / archive 写回仓库
+  contents: write           # 需要把 seen_urls.json / monitor.log / archive 写回仓库
 
 concurrency:
   group: customs-monitor
@@ -53,103 +63,12 @@ jobs:
       - name: 检出仓库
         uses: actions/checkout@v7
 
-      - name: 补跑闸门（找最早未完成时段，跨天兜底）
-        id: gate
-        env:
-          PUSH_TZ: ${{ vars.PUSH_TZ }}
-          PUSH_TIMES: ${{ vars.PUSH_TIMES }}
-          PUSH_DAYS: ${{ vars.PUSH_DAYS }}
-          FORCE: ${{ inputs.force }}
-        run: |
-          set -euo pipefail
-
-          # 手动触发且 force=true 时跳过时段闸门，立即抓取一次（测试/临时补抓用）。
-          # 不会写 slot_state.json，因此不影响正常的定时时段记录。
-          if [ "${FORCE:-}" = "true" ]; then
-            echo "手动强制运行：跳过时段闸门"
-            echo "run=true" >> "$GITHUB_OUTPUT"
-            echo "slot_key=" >> "$GITHUB_OUTPUT"
-            exit 0
-          fi
-
-          # 推送时间三变量（Settings → Variables 改，无需改代码/commit）：
-          #   PUSH_TZ     时区，默认 Asia/Hong_Kong
-          #   PUSH_TIMES  逗号分隔 HH:MM（按时区先后顺序），默认 "07:37,15:47,21:30"
-          #   PUSH_DAYS   星期过滤，cron 风格 0-6（0=周日），默认 * 表示每天
-          TZ_VAL="${PUSH_TZ:-Asia/Hong_Kong}"
-          TIMES_VAL="${PUSH_TIMES:-07:37,15:47,21:30}"
-          DAYS_VAL="${PUSH_DAYS:-*}"
-
-          NOW=$(TZ="$TZ_VAL" date +%H:%M)
-          TODAY=$(TZ="$TZ_VAL" date +%F)
-          YESTERDAY=$(TZ="$TZ_VAL" date -d 'yesterday' +%F)
-          echo "时区=$TZ_VAL 今天=$TODAY($NOW) 昨天=$YESTERDAY"
-          echo "PUSH_TIMES='$TIMES_VAL' PUSH_DAYS='$DAYS_VAL'"
-
-          # 某天是否被 PUSH_DAYS 允许（* / 单值 / a-b / 逗号组合；0=周日）
-          day_allowed() {
-            local d="$1" dow part s e
-            dow=$(TZ="$TZ_VAL" date -d "$d" +%w)
-            if [ "$DAYS_VAL" = "*" ]; then return 0; fi
-            local IFS=','
-            local -a PARTS=()
-            read -ra PARTS <<< "$DAYS_VAL"
-            for part in "${PARTS[@]}"; do
-              part="${part// /}"
-              if [[ "$part" == *-* ]]; then
-                s="${part%-*}"; e="${part#*-}"
-                if [ "$dow" -ge "$s" ] && [ "$dow" -le "$e" ]; then return 0; fi
-              elif [ "$dow" = "$part" ]; then
-                return 0
-              fi
-            done
-            return 1
-          }
-
-          # 已完成判断（slot_state.json 多 key：{日期}_{HH:MM}）
-          completed() {
-            local key="$1"
-            [ -f slot_state.json ] && grep -q "$key" slot_state.json
-          }
-
-          IFS=',' read -ra SLOTS <<< "$TIMES_VAL"
-
-          # 今天优先（保持准点），昨天作跨天兜底（只补昨天遗漏的时段）
-          DUE_KEY=""
-          if day_allowed "$TODAY"; then
-            for SLOT in "${SLOTS[@]}"; do
-              SLOT="${SLOT// /}"
-              if [[ "$NOW" < "$SLOT" ]]; then continue; fi
-              KEY="${TODAY}_${SLOT}"
-              if ! completed "$KEY"; then DUE_KEY="$KEY"; break; fi
-            done
-          fi
-          if [ -z "$DUE_KEY" ] && day_allowed "$YESTERDAY"; then
-            for SLOT in "${SLOTS[@]}"; do
-              SLOT="${SLOT// /}"
-              KEY="${YESTERDAY}_${SLOT}"
-              if ! completed "$KEY"; then DUE_KEY="$KEY"; break; fi
-            done
-          fi
-
-          if [ -z "$DUE_KEY" ]; then
-            echo "所有已过时段均已完成（含昨天兜底），跳过。"
-            echo "run=false" >> "$GITHUB_OUTPUT"
-            exit 0
-          fi
-
-          echo "待跑时段：$DUE_KEY"
-          echo "run=true" >> "$GITHUB_OUTPUT"
-          echo "slot_key=${DUE_KEY}" >> "$GITHUB_OUTPUT"
-
       - name: 安装 Python
-        if: steps.gate.outputs.run == 'true'
         uses: actions/setup-python@v7
         with:
           python-version: "3.11"
 
       - name: 检查推送密钥是否已配置
-        if: steps.gate.outputs.run == 'true'
         env:
           SERVERCHAN_SENDKEY: ${{ secrets.SERVERCHAN_SENDKEY }}
           PUSHPLUS_TOKEN: ${{ secrets.PUSHPLUS_TOKEN }}
@@ -166,7 +85,6 @@ jobs:
           fi
 
       - name: 运行监控脚本
-        if: steps.gate.outputs.run == 'true'
         env:
           SERVERCHAN_SENDKEY: ${{ secrets.SERVERCHAN_SENDKEY }}
           PUSHPLUS_TOKEN: ${{ secrets.PUSHPLUS_TOKEN }}
@@ -189,28 +107,13 @@ jobs:
               ;;
           esac
 
-      - name: 标记本时段已完成（脚本成功后才写）
-        if: success() && steps.gate.outputs.run == 'true' && steps.gate.outputs.slot_key != ''
-        run: |
-          if [ -f slot_state.json ]; then
-            EXISTING=$(cat slot_state.json)
-          else
-            EXISTING="{}"
-          fi
-          echo "$EXISTING" | jq \
-            --arg key "${{ steps.gate.outputs.slot_key }}" \
-            --arg ts "$(TZ='Asia/Hong_Kong' date '+%F %T')" \
-            '.[$key] = $ts' > slot_state.json.tmp
-          mv slot_state.json.tmp slot_state.json
-          cat slot_state.json
-
       - name: 保存已推送记录与每日存档（写回仓库）
-        if: always() && steps.gate.outputs.run == 'true'
+        if: always()
         continue-on-error: true
         run: |
           git config user.name "github-actions[bot]"
           git config user.email "github-actions[bot]@users.noreply.github.com"
-          git add seen_urls.json monitor.log archive slot_state.json 2>/dev/null || true
+          git add seen_urls.json monitor.log archive 2>/dev/null || true
           if git diff --cached --quiet; then
             echo "无状态变化，跳过提交"
           else
@@ -221,7 +124,7 @@ jobs:
           fi
 
       - name: 上传运行日志与每日存档（便于排查/下载）
-        if: always() && steps.gate.outputs.run == 'true'
+        if: always()
         uses: actions/upload-artifact@v7
         with:
           name: monitor-log-${{ github.run_number }}

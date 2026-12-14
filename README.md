@@ -1,6 +1,7 @@
 # 港澳海关监控 —— 云端部署包
 
-把这个文件夹里的内容上传到云端，脚本就会**每天自动运行，电脑关机也没关系**。
+把这个文件夹里的内容上传到云端，脚本就会**每天自动运行，电脑关机也没关系**
+（定时由外部 cron 触发，见第 8 步；GitHub 内置定时器已移除）。
 
 当前部署包位置：`C:\Users\Alex\Desktop\DEEPSEEK\云部署\`
 
@@ -29,7 +30,7 @@
 | `config.json` | 过滤配置（SendKey 留空，改由 GitHub Secrets 注入，更安全） |
 | `seen_urls.json` | 已推送记录（带上本机现有记录，避免云端首次运行重复推送历史新闻） |
 | `requirements.txt` | 纯标准库，无需第三方依赖 |
-| `.github/workflows/customs-monitor.yml` | 定时任务定义（默认每天香港 07:37 / 15:47 / 21:30，时段可配置，见「推送时间配置」） |
+| `.github/workflows/customs-monitor.yml` | 任务定义：**不含 GitHub 内置定时器**，只由外部 cron 按 07:37 / 15:47 / 21:30 调 dispatch 触发（见「定时与推送时间（外部 cron）」） |
 | `.gitignore` | 忽略缓存/锁文件 |
 | `archive/` | **每日 markdown 存档**（脚本自动生成并提交回仓库，见下文「每日存档」一节） |
 
@@ -42,7 +43,7 @@ RTHK 同理用官方 RSS 而非其站内搜索（搜尋页同样是 JS 渲染，
 都拿不到），所以只有 GitHub Actions 上这一源会生效；本机/SCF 运行时它会报抓取失败，但
 「单个来源失败不影响其他来源」，其余三个源照常推送。
 ⚠️ **它是快照式补充**：即时新闻 RSS 一次只回约 20 条（约覆盖最近 3 小时），而本监控每天只在
-你设定的时段执行，所以抓不到两次运行之间的全部 RTHK 新闻；香港海关官方源才是长时窗兜底。
+外部 cron 给的几个时刻运行，所以抓不到两次运行之间的全部 RTHK 新闻；香港海关官方源才是长时窗兜底。
 
 RTHK 来源可在 `config.json` 里调：
 
@@ -54,7 +55,7 @@ RTHK 来源可在 `config.json` 里调：
 | `rthk_max_items` | `10` | 该来源单次推送最多多少条 |
 | `rthk_snippet_chars` | `500` | 摘要从 RSS 正文截取多少字 |
 
-## 操作步骤（8 步）
+## 操作步骤（9 步）
 
 ### 第 1 步：注册/登录 GitHub
 打开 https://github.com ，没有账号就注册一个（免费）。
@@ -119,8 +120,38 @@ requirements.txt
 - 回到仓库首页，应能看到新出现的 **`archive`** 文件夹（里面有当天的 md 存档）；
   若没有，说明「保存已推送记录与每日存档（写回仓库）」这一步没成功，见第 6 步的权限设置
 
-### 第 8 步：完成，之后全自动
-之后每天**按你设定的推送时段**（默认香港时间 07:37 / 15:47 / 21:30，见下方「推送时间配置」）自动运行，你的电脑可以关机、可以不在线。
+### 第 8 步：配置外部定时触发（cron-job.org，替代 GitHub 内置定时器）
+
+本仓库**不再使用 GitHub 自己的定时器**（原来的每小时「心跳双探测」已删除），定时全部靠外部 cron
+调 GitHub 的 dispatch 接口触发。以免费的 cron-job.org 为例（每个推送时刻建一个任务）：
+
+1. 打开 <https://console.cron-job.org/> → 注册/登录 → **Create cronjob**
+2. **Title** 随便填（如 `海关监控 07:37`）
+3. **URL** 填（三个任务相同）：
+   ```
+   https://api.github.com/repos/alexking9900/customs-monitor/actions/workflows/customs-monitor.yml/dispatches
+   ```
+4. **Schedule**：按你要的推送时刻建任务，默认香港时间 **07:37 / 15:47 / 21:30**（时区选 `Asia/Hong_Kong`）
+5. 展开 **Advanced** → 请求方法选 **POST**，Headers 填：
+   ```
+   Authorization: Bearer 你的PAT
+   Accept: application/vnd.github+json
+   X-GitHub-Api-Version: 2022-11-28
+   Content-Type: application/json
+   ```
+   Body 填：
+   ```
+   {"ref":"main","inputs":{}}
+   ```
+6. PAT 在 GitHub → 右上头像 → Settings → Developer settings → Personal access tokens →
+   **Fine-grained tokens** 生成，只授权本仓库，权限勾 **Actions: Read and write** + **Contents: Read and write**
+7. 保存后可在 cron-job.org 里点 **Test run**：返回 **204** 表示触发成功（GitHub 的 Actions 里会出现一次运行）
+
+> 想改推送时间：直接改 cron-job.org 里各任务的时间即可，不用改仓库、不用 commit。
+
+### 第 9 步：完成，之后全自动
+
+外部 cron 到点会触发一次抓取，你的电脑可以关机、可以不在线。
 每次运行会把 `seen_urls.json`、`monitor.log` 和当天的 `archive/2026-XX-XX.md` 存档提交回仓库
 （顺便让你能在网页上直接看日志和存档）。
 
@@ -170,42 +201,41 @@ requirements.txt
 | `archive_max_items` | `0` | 每个来源每天最多存档多少条，`0` = 不限（推荐保持 0） |
 | `archive_snippet_chars` | `300` | 存档里摘要保留多少字（比推送的 100 字长，便于日后回看） |
 
-> 存档目录会一直增长（每天约几 KB），同时也让仓库始终有提交活动，
-> 避免 GitHub 因「60 天无活动」停用定时任务。
+> 存档目录会一直增长（每天约几 KB），同时也让仓库始终有提交活动（顺带保持 Actions 记录可追溯）。
 > 如果哪天真想清空历史，在仓库里删除 `archive/` 目录即可（删除后下次运行自动重建）。
 
 ---
 
-## 推送时间配置（照 daily.txt 三变量：改 Settings 即生效，无需改代码/commit）
+## 定时与推送时间（外部 cron 决定，不用改代码）
 
-在仓库 **Settings → Secrets and variables → Actions → Variables** 里添加（可留空用默认）：
+**2026-12-14 起，GitHub 内置定时器（原每小时 :17 / :47 的双 cron 心跳 + 时段闸门）已整体删除。**
+本仓库现在只有 `workflow_dispatch` 一种触发方式，定时全部由**外部 cron** 负责（配置见第 8 步的 cron-job.org）。
 
-| 变量 | 默认 | 说明 |
-|---|---|---|
-| `PUSH_TZ` | `Asia/Hong_Kong` | 时区（IANA）。推送时段按这个时区解释 |
-| `PUSH_TIMES` | `07:37,15:47,21:30` | 一天要推送的 `HH:MM` 时段，逗号分隔，**按时区先后顺序**填。例：`"08:00,14:00,21:00"` |
-| `PUSH_DAYS` | `*`（每天） | 星期过滤，cron 风格 0-6（0=周日）。例：`"1-5"`=工作日、`"1,3,5"`=周一三五、`"0,6"`=仅周末 |
-
-> 改这三项**不用改工作流、不用重新 commit**，下一次扫描（:17 或 :47）就按新时段执行。
-> 注意：`PUSH_TZ` 只决定「几点推送」，不改变抓取的数据本身（港澳新闻）。
+| 项 | 现在的做法 |
+|---|---|
+| 谁决定推送时间 | cron-job.org 上各个任务的触发时间，默认香港时间 `07:37 / 15:47 / 21:30` |
+| 想改时间 | 改 cron-job.org 里任务的时间，**不用**改仓库、不用 commit |
+| 想改星期（只工作日推） | cron-job.org 任务里选「每周几」或写自定义 cron 表达式 |
+| 旧变量 `PUSH_TZ` / `PUSH_TIMES` / `PUSH_DAYS` | **已废弃**：它们原来只被删掉的闸门使用，现在留着也不起作用，可删可留 |
+| 重复触发 | 外部 cron 重试/重复触发不会重复推送同一条（`seen_urls.json` 去重），只是多跑一次抓取 |
+| 抓取内容 | 与触发时间无关：每次都抓当前最新、`max_age_days` 内的内容 |
 
 ## 时间与运行机制
 
 | 项目 | 说明 |
 |---|---|
-| 运行时间 | 心跳双探测：每小时 :17 和 :47 各一次（默认 HK 08:17~23:47），闸门挑「已过时点且未完成」的时段执行（一个时段只跑一次）；具体时段由 `PUSH_TIMES` 决定 |
-| 心跳冗余 | 每小时 :17、:47 探测两次，GitHub 随机丢一次定时任务时另一条 30 分钟内补上（照 daily.txt 的双 cron 心跳） |
-| 跨天兜底 | 某时段当天被 GitHub 吞掉没跑时，次日扫描会补上「昨天」遗漏的时段（照 daily.txt 的 catchup 思路） |
-| 去重 | 云端从 `seen_urls.json` 读已推送记录，和本机逻辑一致（第二道保险） |
-| 状态文件 | `slot_state.json` 多 key 记录已完成时段（`{日期}_{HH:MM}` → 时间戳），闸门据此判断哪些时段已完成 |
+| 触发 | 只有 `workflow_dispatch`：外部 cron（cron-job.org 等）在预设时刻 POST dispatch 接口触发一次；GitHub 内置定时器已删除 |
+| 一次运行做什么 | 抓取四个来源 → 关键词过滤 → 去重 → 微信推送 → 写当天 `archive/` 存档 → 状态提交回仓库 |
+| 为什么不用 GitHub 定时器 | GitHub 的 `schedule` 常延迟、偶尔整条丢；原先靠「每小时两次心跳 + 时段闸门 + 跨天兜底」硬撑，改外部 cron 后不必再跑空探测 |
+| 去重 | 云端从 `seen_urls.json` 读已推送记录，和本机逻辑一致 |
 | 每日存档 | 每次运行把新抓到的条目写入 `archive/YYYY-MM-DD.md`，并刷新 `archive/index.md`，一起提交回仓库 |
-| 免费额度 | 私有仓库每月 2000 分钟；真推送每次约 1-3 分钟（每天 3 次 ≈ 180 分钟/月），心跳空探测每次 <1 分钟秒退（每天 32 次），合计约 600 分钟/月，仍在额度内 |
-| 不会自动停用 | GitHub 会停用「60 天无活动」仓库的定时任务；本方案每天都会提交状态文件，仓库始终有活动 |
-| 手动补跑 | 随时可在 Actions → Customs Monitor → Run workflow 手动跑一次 |
+| 免费额度 | 私有仓库每月 2000 分钟；真推送每次约 1-3 分钟 × 每天 3 次 ≈ 90-270 分钟/月，没有空探测消耗 |
+| 不会自动停用 | 已没有 GitHub 定时器，不存在「60 天无活动自动停用」问题（仓库每天仍有状态提交） |
+| 手动补跑 | 随时可在 Actions → Customs Monitor → Run workflow 手动跑一次（`mode` 可选 dry-run / push-test 等） |
 
 ## 注意事项
 
-1. **cron 可能延迟**：免费 runner 在高峰期会排队，通常延迟几分钟，偶尔更久。要精确准点需要方案 C 的服务器。
+1. **执行可能延迟**：外部 cron 触发本身是准点的，但 GitHub 免费 runner 在高峰期要排队，实际开始通常晚几分钟，偶尔更久。要精确准点需要方案 C 的服务器。
 2. **澳门站点抓取失败怎么办**：GitHub 的 runner 在境外，若澳门网站访问不畅，日志里会显示「澳门抓取失败: ...」，**香港部分仍会正常推送**。若长期失败，改用方案 B/C（国内网络访问 .mo 站点更稳）。
 3. **改配置**：直接在 GitHub 网页上点开 `config.json` → 铅笔图标编辑 → Commit，下次运行即生效（例如把 `macau_tags` 改成 `["執法行動","海關動態"]`）。
 4. **看运行日志**：Actions → 点某次运行 → 看输出；或直接在仓库里看 `monitor.log`。
